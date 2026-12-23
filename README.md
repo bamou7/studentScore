@@ -135,6 +135,10 @@ studentScore/
 
 如果有问题，请直接开一个 [Issue](https://github.com/bamou7/studentScore/issues)；有具体的复现步骤、截图或日志最好。也可以先使用 [反馈模板](https://github.com/bamou7/studentScore/issues/new?template=feedback.md)。
 
+## 许可证
+
+本项目自写代码采用 [MIT License](LICENSE)，Copyright (c) 2026 bamou7。
+
 ## 第三方许可
 
 本项目的真实 `.xlsx` 导出使用 [QXlsx](https://github.com/QtExcel/QXlsx) v1.5.1.1（MIT License）。第三方源码和许可证原文保留在 `third_party/QXlsx/`，其中 `third_party/QXlsx/LICENSE` 是原始许可证。
