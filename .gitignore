@@ -1,0 +1,32 @@
+# CMake / Qt build output
+build/
+build-*/
+build_test/
+**/build_test/
+.qtcreator/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+*.user
+*.autosave
+*.pro.user
+
+# Generated binaries / release dirs
+dist/
+release/
+*.exe
+*.dll
+*.o
+*.obj
+*.a
+*.so
+
+# Local backup / runtime data / recovery files
+backup/
+acl-recovery/
+data/student_scores.json
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
