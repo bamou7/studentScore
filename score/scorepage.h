@@ -1,6 +1,7 @@
 #ifndef SCOREPAGE_H
 #define SCOREPAGE_H
 
+#include <QString>
 #include <QWidget>
 
 class DataStore;
@@ -28,12 +29,17 @@ public slots:
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
     void showEvent(QShowEvent *event) override;
+    virtual QString chooseImportFile();
 
 private slots:
     void handleSelectionChanged();
     void handleValueChanged();
+    void newScore();
+    void editSelectedScore();
+    void setMultiSelectMode(bool enabled);
     void saveScore();
     void deleteScore();
+    void importScores();
 
 private:
     void fitColumnsToContents();
@@ -41,6 +47,7 @@ private:
     void loadSelectedScore();
     void updateTotalPreview();
     void updateTable();
+    void updateTableSummary();
     void updateControlsState();
     QString currentStudentId() const;
     QString currentCourseId() const;
@@ -60,9 +67,14 @@ private:
     QLabel *m_hintLabel = nullptr;
     QLabel *m_feedbackLabel = nullptr;
     QLabel *m_tableSummaryLabel = nullptr;
+    QPushButton *m_addButton = nullptr;
+    QPushButton *m_editButton = nullptr;
+    QPushButton *m_multiSelectButton = nullptr;
     QPushButton *m_saveButton = nullptr;
     QPushButton *m_deleteButton = nullptr;
+    QPushButton *m_importButton = nullptr;
     QTableWidget *m_table = nullptr;
+    bool m_multiSelectMode = false;
     bool m_userAdjustedColumns = false;
     bool m_adjustingColumns = false;
     int m_toggleSelectionRow = -1;

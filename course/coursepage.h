@@ -25,17 +25,24 @@ public:
                         const UserSession &session,
                         QWidget *parent = nullptr);
 
+    // v2.4：解析并整批导入指定的 .xlsx 文件；成功返回 true。
+    // 界面入口 importCoursesFromExcel() 在文件对话框取消时直接返回，不改数据。
+    bool importCoursesFromFile(const QString &filePath);
+
 public slots:
     void refresh();
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
     void showEvent(QShowEvent *event) override;
+    // 选择 Excel 文件的测试接缝；默认调用 QFileDialog::getOpenFileName()。
+    virtual QString chooseImportExcelFile();
 
 private slots:
     void addCourse();
     void editSelectedCourse();
     void deleteSelectedCourses();
+    void importCoursesFromExcel();
     void clearSearch();
     void updateCheckStatesFromSelection();
     void onItemChanged(QTableWidgetItem *item);
@@ -48,6 +55,7 @@ private:
     void restoreSelectionByIds(const QStringList &ids);
     void handleCheckColumnClick(int row, Qt::KeyboardModifiers modifiers);
     void updateCountLabel();
+    void setMultiSelectMode(bool enabled);
 
     DataStore *m_store = nullptr;
     const UserSession *m_session = nullptr;
@@ -56,6 +64,8 @@ private:
     QPushButton *m_addButton = nullptr;
     QPushButton *m_editButton = nullptr;
     QPushButton *m_deleteButton = nullptr;
+    QPushButton *m_multiSelectButton = nullptr;
+    QPushButton *m_importButton = nullptr;
     QTableWidget *m_table = nullptr;
     QLabel *m_countLabel = nullptr;
     bool m_updatingChecks = false;

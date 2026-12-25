@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-find_package(Qt6 6.5 REQUIRED COMPONENTS Core Widgets)
+find_package(Qt6 6.5 REQUIRED COMPONENTS Core Widgets Network)
 qt_standard_project_setup()
 
 # QXlsx（MIT，源码随工程放在 third_party/QXlsx）用于导出真正的 .xlsx。
@@ -51,6 +51,13 @@ qt_add_executable(studentScore
     "${CMAKE_CURRENT_SOURCE_DIR}/app/main.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/app/mainwindow.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/app/mainwindow.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/app/dataexcel.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/app/dataexcel.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/app/appinfo.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/app/helpcontent.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/app/helpcontent.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/app/updatechecker.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/app/updatechecker.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/app/roleselectdialog.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/app/roleselectdialog.h"
     ${PAGE_SOURCES}
@@ -71,6 +78,7 @@ target_link_libraries(studentScore PRIVATE
     QXlsx::QXlsx
     Qt6::Core
     Qt6::Widgets
+    Qt6::Network
 )
 target_compile_features(studentScore PRIVATE cxx_std_17)
 

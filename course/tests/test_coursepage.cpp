@@ -398,10 +398,11 @@ void CoursePageTest::tableAndSearch()
         QCOMPARE(header->sectionResizeMode(column), QHeaderView::Interactive);
     }
 
-    // 只读、整行选择、支持多选。
+    // 只读、整行选择；默认单选，点击“多选”后才显示复选框并支持多选。
     QCOMPARE(table->editTriggers(), QAbstractItemView::NoEditTriggers);
     QCOMPARE(table->selectionBehavior(), QAbstractItemView::SelectRows);
-    QCOMPARE(table->selectionMode(), QAbstractItemView::ExtendedSelection);
+    QCOMPARE(table->selectionMode(), QAbstractItemView::SingleSelection);
+    QVERIFY(table->isColumnHidden(kCheckColumn));
     QVERIFY(!(table->item(0, kIdColumn)->flags() & Qt::ItemIsEditable));
     QVERIFY(table->item(0, kCheckColumn)->flags() & Qt::ItemIsUserCheckable);
     QCOMPARE(table->item(0, kCheckColumn)->checkState(), Qt::Unchecked);
@@ -985,8 +986,17 @@ void CoursePageTest::multiSelect()
     showPage(page);
     auto *table = tableOf(&page);
     auto *editButton = buttonOf(&page, "editCourseButton");
-    QVERIFY(table && editButton);
+    auto *multiButton = buttonOf(&page, "multiSelectButton");
+    QVERIFY(table && editButton && multiButton);
     QCOMPARE(table->rowCount(), 4);
+    QVERIFY(!multiButton->isChecked());
+    QVERIFY(table->isColumnHidden(kCheckColumn));
+    QCOMPARE(table->selectionMode(), QAbstractItemView::SingleSelection);
+
+    multiButton->click();
+    QVERIFY(multiButton->isChecked());
+    QVERIFY(!table->isColumnHidden(kCheckColumn));
+    QCOMPARE(table->selectionMode(), QAbstractItemView::ExtendedSelection);
 
     // 点击复选框：普通点击逐个累加，不破坏已有勾选。
     QVERIFY(clickCheckCell(table, 0));
@@ -1075,8 +1085,12 @@ void CoursePageTest::batchDeleteCourses()
     showPage(page);
     auto *table = tableOf(&page);
     auto *deleteButton = buttonOf(&page, "deleteCourseButton");
-    QVERIFY(table && deleteButton);
+    auto *multiButton = buttonOf(&page, "multiSelectButton");
+    QVERIFY(table && deleteButton && multiButton);
     QCOMPARE(table->rowCount(), 4);
+    multiButton->click();
+    QVERIFY(multiButton->isChecked());
+    QVERIFY(!table->isColumnHidden(kCheckColumn));
 
     // 勾选两门无成绩课程，一次删除。
     QVERIFY(clickCheckCell(table, rowOfCourse(table, QStringLiteral("C001"))));

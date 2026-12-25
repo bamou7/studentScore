@@ -5,12 +5,18 @@
 #include "permissions.h"
 #include "user_session.h"
 
+#include <xlsxcellrange.h>
+#include <xlsxdocument.h>
+#include <xlsxworksheet.h>
+
 #include <QAbstractItemView>
 #include <QApplication>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
 #include <QEvent>
+#include <QFileDialog>
+#include <QFileInfo>
 #include <QFontMetrics>
 #include <QFormLayout>
 #include <QHBoxLayout>
@@ -26,6 +32,7 @@
 #include <QTableWidget>
 #include <QTableWidgetItem>
 #include <QTimer>
+#include <QVariant>
 #include <QVBoxLayout>
 
 #include <cmath>
@@ -48,6 +55,15 @@ enum Column {
 
 constexpr double kWeightTolerance = 0.01;
 
+const QString kExpectedImportHeader = QStringLiteral(
+    "课程号 | 课程名 | 学分 | 平时权重 | 实验权重 | 期中权重 | 期末权重");
+
+const QString kImportFormatHint = QStringLiteral(
+    "第1行表头：课程号 | 课程名 | 学分 | 平时权重 | 实验权重 | 期中权重 | 期末权重\n"
+    "第2行起：每行1门课程，7列均必填；学分大于0，权重0–100且合计100\n"
+    "示例：C001 | C++程序设计 | 4 | 20 | 20 | 20 | 40\n"
+    "提示：表格的“选择”复选框列不是导入列；权重写数值，不带 %。");
+
 bool setError(QString *error, const QString &message)
 {
     if (error) {
@@ -66,6 +82,297 @@ QString formatNumber(double value)
         text.chop(1);
     }
     return text;
+}
+
+QString withExpectedImportHeader(const QString &message)
+{
+    return message + QStringLiteral("\n期望表头：") + kExpectedImportHeader;
+}
+
+bool isNumericVariant(const QVariant &value)
+{
+    switch (value.typeId()) {
+    case QMetaType::Double:
+    case QMetaType::Float:
+    case QMetaType::Int:
+    case QMetaType::UInt:
+    case QMetaType::Long:
+    case QMetaType::ULong:
+    case QMetaType::LongLong:
+    case QMetaType::ULongLong:
+    case QMetaType::Short:
+    case QMetaType::UShort:
+        return true;
+    default:
+        return false;
+    }
+}
+
+QString numberToText(double value)
+{
+    if (std::isfinite(value) && std::floor(value) == value
+        && std::fabs(value) < 1e15) {
+        return QString::number(value, 'f', 0);
+    }
+    return QString::number(value, 'g', 15);
+}
+
+QString courseCellText(const QVariant &value)
+{
+    if (value.isNull()) {
+        return QString();
+    }
+    if (value.typeId() == QMetaType::QString) {
+        return value.toString().trimmed();
+    }
+    if (isNumericVariant(value)) {
+        return numberToText(value.toDouble()).trimmed();
+    }
+    return QString();
+}
+
+bool courseCellBlank(const QVariant &value)
+{
+    if (value.isNull()) {
+        return true;
+    }
+    if (value.typeId() == QMetaType::QString) {
+        return value.toString().trimmed().isEmpty();
+    }
+    return false;
+}
+
+bool parseNumericCell(const QVariant &value, double *number)
+{
+    if (!number || value.isNull()) {
+        return false;
+    }
+    if (value.typeId() == QMetaType::QString) {
+        const QString text = value.toString().trimmed();
+        if (text.isEmpty() || text.contains(QLatin1Char('%'))) {
+            return false;
+        }
+        bool ok = false;
+        const double parsed = text.toDouble(&ok);
+        if (!ok || !std::isfinite(parsed)) {
+            return false;
+        }
+        *number = parsed;
+        return true;
+    }
+    if (isNumericVariant(value)) {
+        const double parsed = value.toDouble();
+        if (!std::isfinite(parsed)) {
+            return false;
+        }
+        *number = parsed;
+        return true;
+    }
+    return false;
+}
+
+// 解析第一张工作表；只做读取和格式校验，不修改 DataStore。
+bool parseCourseWorkbook(const QString &filePath,
+                         std::vector<Course> *records,
+                         QString *error)
+{
+    if (records) {
+        records->clear();
+    }
+    const auto fail = [error](const QString &message) {
+        if (error) {
+            *error = message;
+        }
+        return false;
+    };
+
+    if (QFileInfo(filePath).suffix().compare(
+            QStringLiteral("xlsx"), Qt::CaseInsensitive) != 0) {
+        return fail(QStringLiteral(
+            "只支持 .xlsx 格式的 Excel 文件（不支持 .xls、CSV 等）"));
+    }
+
+    QXlsx::Document document(filePath);
+    if (!document.load()) {
+        return fail(QStringLiteral(
+            "无法读取 Excel 文件，请确认文件存在且是有效的 .xlsx 工作簿"));
+    }
+
+    if (document.sheetNames().isEmpty()) {
+        return fail(withExpectedImportHeader(
+            QStringLiteral("第 1 行表头错误：工作簿中没有工作表")));
+    }
+    if (!document.selectSheet(0)) {
+        return fail(withExpectedImportHeader(
+            QStringLiteral("第 1 行表头错误：无法读取第一张工作表")));
+    }
+    QXlsx::Worksheet *sheet = document.currentWorksheet();
+    if (!sheet) {
+        return fail(withExpectedImportHeader(
+            QStringLiteral("第 1 行表头错误：无法读取第一张工作表")));
+    }
+
+    const QXlsx::CellRange range = sheet->dimension();
+    if (!range.isValid() || range.lastRow() < 1 || range.lastColumn() < 1) {
+        return fail(withExpectedImportHeader(
+            QStringLiteral("第 1 行表头错误：第一张工作表为空")));
+    }
+
+    const int lastRow = range.lastRow();
+    const int lastColumn = range.lastColumn();
+    const QStringList expectedColumns{
+        QStringLiteral("课程号"),
+        QStringLiteral("课程名"),
+        QStringLiteral("学分"),
+        QStringLiteral("平时权重"),
+        QStringLiteral("实验权重"),
+        QStringLiteral("期中权重"),
+        QStringLiteral("期末权重"),
+    };
+    const int requiredColumns = expectedColumns.size();
+
+    // 第 1 行表头：仅忽略首尾空白，其余必须逐列完全一致。
+    for (int column = requiredColumns + 1; column <= lastColumn; ++column) {
+        const QString extra = courseCellText(sheet->read(1, column));
+        if (!extra.isEmpty()) {
+            return fail(withExpectedImportHeader(
+                QStringLiteral("第 1 行表头错误：多出第 %1 列“%2”，只允许 %3 列")
+                    .arg(column)
+                    .arg(extra)
+                    .arg(requiredColumns)));
+        }
+    }
+    if (lastColumn < requiredColumns) {
+        return fail(withExpectedImportHeader(
+            QStringLiteral("第 1 行表头错误：缺少列，应有 %1 列，实际为 %2 列")
+                .arg(requiredColumns)
+                .arg(lastColumn)));
+    }
+    for (int column = 1; column <= requiredColumns; ++column) {
+        const QString actual = courseCellText(sheet->read(1, column));
+        const QString expected = expectedColumns.at(column - 1);
+        if (actual != expected) {
+            return fail(withExpectedImportHeader(
+                QStringLiteral("第 1 行表头错误：第 %1 列应为“%2”，实际为“%3”")
+                    .arg(column)
+                    .arg(expected,
+                         actual.isEmpty() ? QStringLiteral("（空）") : actual)));
+        }
+    }
+
+    if (lastRow < 2) {
+        return fail(withExpectedImportHeader(
+            QStringLiteral("没有数据行：第 2 行起至少应有 1 行课程数据")));
+    }
+
+    const QStringList numericNames{
+        QStringLiteral("学分"),
+        QStringLiteral("平时权重"),
+        QStringLiteral("实验权重"),
+        QStringLiteral("期中权重"),
+        QStringLiteral("期末权重"),
+    };
+    std::vector<Course> parsed;
+    parsed.reserve(static_cast<std::size_t>(lastRow - 1));
+
+    for (int row = 2; row <= lastRow; ++row) {
+        bool rowBlank = true;
+        for (int column = 1; column <= lastColumn; ++column) {
+            if (!courseCellBlank(sheet->read(row, column))) {
+                rowBlank = false;
+                break;
+            }
+        }
+        if (rowBlank) {
+            return fail(withExpectedImportHeader(
+                QStringLiteral("第 %1 行为空行，数据区不允许空行").arg(row)));
+        }
+
+        for (int column = requiredColumns + 1; column <= lastColumn; ++column) {
+            if (!courseCellBlank(sheet->read(row, column))) {
+                return fail(withExpectedImportHeader(
+                    QStringLiteral("第 %1 行：第 %2 列存在多余内容，只允许 %3 列")
+                        .arg(row)
+                        .arg(column)
+                        .arg(requiredColumns)));
+            }
+        }
+
+        const QString id = courseCellText(sheet->read(row, 1));
+        const QString name = courseCellText(sheet->read(row, 2));
+        if (id.isEmpty()) {
+            return fail(withExpectedImportHeader(
+                QStringLiteral("第 %1 行，“课程号”：不能为空").arg(row)));
+        }
+        if (name.isEmpty()) {
+            return fail(withExpectedImportHeader(
+                QStringLiteral("第 %1 行，“课程名”：不能为空").arg(row)));
+        }
+
+        double numbers[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
+        for (int i = 0; i < 5; ++i) {
+            const QVariant value = sheet->read(row, 3 + i);
+            if (courseCellBlank(value)) {
+                return fail(withExpectedImportHeader(
+                    QStringLiteral("第 %1 行，“%2”：不能为空")
+                        .arg(row)
+                        .arg(numericNames.at(i))));
+            }
+            if (!parseNumericCell(value, &numbers[i])) {
+                return fail(withExpectedImportHeader(
+                    QStringLiteral("第 %1 行，“%2”：必须是有效数字（不能带百分号、单位或文字）")
+                        .arg(row)
+                        .arg(numericNames.at(i))));
+            }
+        }
+
+        Course course;
+        course.id = id;
+        course.name = name;
+        course.credit = numbers[0];
+        course.usualWeight = numbers[1];
+        course.labWeight = numbers[2];
+        course.midtermWeight = numbers[3];
+        course.finalWeight = numbers[4];
+
+        if (course.credit <= 0.0) {
+            return fail(withExpectedImportHeader(
+                QStringLiteral("第 %1 行，“学分”：必须大于 0").arg(row)));
+        }
+        const double weights[4] = {
+            course.usualWeight,
+            course.labWeight,
+            course.midtermWeight,
+            course.finalWeight,
+        };
+        for (int i = 0; i < 4; ++i) {
+            if (weights[i] < 0.0 || weights[i] > 100.0) {
+                return fail(withExpectedImportHeader(
+                    QStringLiteral("第 %1 行，“%2”：权重必须在 0–100 之间")
+                        .arg(row)
+                        .arg(numericNames.at(i + 1))));
+            }
+        }
+        const double totalWeight = course.usualWeight + course.labWeight
+            + course.midtermWeight + course.finalWeight;
+        if (std::fabs(totalWeight - 100.0) > kWeightTolerance) {
+            return fail(withExpectedImportHeader(
+                QStringLiteral("第 %1 行，“平时权重、实验权重、期中权重、期末权重”：四项权重之和必须为 100（当前为 %2）")
+                    .arg(row)
+                    .arg(formatNumber(totalWeight))));
+        }
+
+        parsed.push_back(course);
+    }
+
+    if (parsed.empty()) {
+        return fail(withExpectedImportHeader(
+            QStringLiteral("没有数据行：第 2 行起至少应有 1 行课程数据")));
+    }
+    if (records) {
+        *records = std::move(parsed);
+    }
+    return true;
 }
 
 QTableWidgetItem *makeItem(const QString &text, bool numeric)
@@ -368,11 +675,22 @@ CoursePage::CoursePage(DataStore *store,
     rootLayout->addLayout(searchLayout);
 
     auto *actionLayout = new QHBoxLayout;
-    m_addButton = new QPushButton(QStringLiteral("新增课程"), this);
+    m_addButton = new QPushButton(QStringLiteral("新增"), this);
     m_addButton->setObjectName(QStringLiteral("addCourseButton"));
-    m_editButton = new QPushButton(QStringLiteral("编辑选中课程"), this);
+    m_importButton = new QPushButton(QStringLiteral("导入"), this);
+    m_importButton->setObjectName(QStringLiteral("importCoursesButton"));
+    m_importButton->setToolTip(
+        QStringLiteral("从 .xlsx 文件批量导入课程：已有课程号更新，新课程号新增"));
+    // v2.4 后续：导入统一移到主窗口“数据 → 导入数据”菜单，本页不再显示导入按钮。
+    m_importButton->hide();
+    m_editButton = new QPushButton(QStringLiteral("编辑"), this);
     m_editButton->setObjectName(QStringLiteral("editCourseButton"));
-    m_deleteButton = new QPushButton(QStringLiteral("删除选中课程"), this);
+    m_multiSelectButton = new QPushButton(QStringLiteral("多选"), this);
+    m_multiSelectButton->setObjectName(QStringLiteral("multiSelectButton"));
+    m_multiSelectButton->setCheckable(true);
+    m_multiSelectButton->setToolTip(
+        QStringLiteral("开启后显示复选框，可勾选多门课程；支持 Shift/Ctrl 选择多行"));
+    m_deleteButton = new QPushButton(QStringLiteral("删除"), this);
     m_deleteButton->setObjectName(QStringLiteral("deleteCourseButton"));
     m_deleteButton->setToolTip(
         QStringLiteral("可一次删除多门课程；在表格中勾选或按 Ctrl/Shift 选择多行"));
@@ -380,6 +698,7 @@ CoursePage::CoursePage(DataStore *store,
     m_countLabel->setObjectName(QStringLiteral("courseCountLabel"));
     actionLayout->addWidget(m_addButton);
     actionLayout->addWidget(m_editButton);
+    actionLayout->addWidget(m_multiSelectButton);
     actionLayout->addWidget(m_deleteButton);
     actionLayout->addStretch(1);
     actionLayout->addWidget(m_countLabel);
@@ -400,7 +719,7 @@ CoursePage::CoursePage(DataStore *store,
     });
     m_table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_table->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_table->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    m_table->setSelectionMode(QAbstractItemView::SingleSelection);
     m_table->setAlternatingRowColors(true);
     m_table->verticalHeader()->setVisible(false);
 
@@ -426,8 +745,12 @@ CoursePage::CoursePage(DataStore *store,
             this, &CoursePage::addCourse);
     connect(m_editButton, &QPushButton::clicked,
             this, &CoursePage::editSelectedCourse);
+    connect(m_multiSelectButton, &QPushButton::toggled,
+            this, &CoursePage::setMultiSelectMode);
     connect(m_deleteButton, &QPushButton::clicked,
             this, &CoursePage::deleteSelectedCourses);
+    connect(m_importButton, &QPushButton::clicked,
+            this, &CoursePage::importCoursesFromExcel);
     connect(m_table, &QTableWidget::cellDoubleClicked,
             this, [this](int row, int column) {
                 if (column == CheckColumn) {
@@ -442,11 +765,15 @@ CoursePage::CoursePage(DataStore *store,
     connect(m_table, &QTableWidget::itemChanged,
             this, &CoursePage::onItemChanged);
     m_table->viewport()->installEventFilter(this);
+    setMultiSelectMode(false);
 
     if (!Permissions::canEditCourses(session)) {
         m_addButton->hide();
         m_editButton->hide();
+        m_multiSelectButton->hide();
         m_deleteButton->hide();
+        m_importButton->setEnabled(false);
+        m_importButton->hide();
         m_table->setColumnHidden(CheckColumn, true);
     }
 
@@ -749,6 +1076,38 @@ void CoursePage::updateCountLabel()
     }
 }
 
+void CoursePage::setMultiSelectMode(bool enabled)
+{
+    if (!m_table) {
+        return;
+    }
+
+    QItemSelectionModel *selection = m_table->selectionModel();
+    QModelIndexList selectedRows;
+    if (selection) {
+        selectedRows = selection->selectedRows(CheckColumn);
+    }
+
+    m_adjustingColumns = true;
+    m_table->setColumnHidden(CheckColumn, !enabled);
+    m_adjustingColumns = false;
+    m_table->setSelectionMode(enabled
+                                  ? QAbstractItemView::ExtendedSelection
+                                  : QAbstractItemView::SingleSelection);
+    m_anchorRow = -1;
+    m_toggleSelectionRow = -1;
+
+    // 退出多选时只保留一个选中项，避免隐藏复选框后仍处于多行选中状态。
+    if (!enabled && selection && selectedRows.size() > 1) {
+        const int keepRow = selectedRows.first().row();
+        m_table->clearSelection();
+        m_table->selectRow(keepRow);
+    }
+
+    updateCheckStatesFromSelection();
+    updateCountLabel();
+}
+
 void CoursePage::clearSearch()
 {
     if (!m_searchEdit) {
@@ -892,4 +1251,129 @@ void CoursePage::deleteSelectedCourses()
                     .arg(failures.join(QLatin1Char('\n')));
         showWarning(this, QStringLiteral("删除课程"), text);
     }
+}
+
+QString CoursePage::chooseImportExcelFile()
+{
+    QDialog dialog(this);
+    dialog.setObjectName(QStringLiteral("importCoursesDialog"));
+    dialog.setWindowTitle(QStringLiteral("导入课程 Excel"));
+    dialog.setModal(true);
+    dialog.setMinimumWidth(640);
+
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *heading = new QLabel(QStringLiteral("请按以下行列格式准备 .xlsx 文件："), &dialog);
+    heading->setStyleSheet(QStringLiteral("font-weight: bold;"));
+    layout->addWidget(heading);
+
+    auto *hint = new QLabel(kImportFormatHint, &dialog);
+    hint->setObjectName(QStringLiteral("importFormatHintLabel"));
+    hint->setTextFormat(Qt::PlainText);
+    hint->setWordWrap(true);
+    hint->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    layout->addWidget(hint);
+
+    auto *note = new QLabel(
+        QStringLiteral("只读取 .xlsx 的第一张工作表；第 1 行为表头，第 2 行起为数据。"),
+        &dialog);
+    note->setWordWrap(true);
+    note->setStyleSheet(QStringLiteral("color: #555555;"));
+    layout->addWidget(note);
+
+    auto *buttonRow = new QHBoxLayout;
+    buttonRow->addStretch(1);
+    auto *chooseButton = new QPushButton(QStringLiteral("选择 Excel 文件…"), &dialog);
+    chooseButton->setObjectName(QStringLiteral("chooseImportFileButton"));
+    chooseButton->setDefault(true);
+    auto *cancelButton = new QPushButton(QStringLiteral("取消"), &dialog);
+    cancelButton->setObjectName(QStringLiteral("cancelImportFileButton"));
+    buttonRow->addWidget(chooseButton);
+    buttonRow->addWidget(cancelButton);
+    layout->addLayout(buttonRow);
+
+    QString selectedPath;
+    QObject::connect(chooseButton, &QPushButton::clicked, &dialog,
+                     [&dialog, &selectedPath]() {
+        const QString path = QFileDialog::getOpenFileName(
+            &dialog,
+            QStringLiteral("选择课程 Excel 文件"),
+            QString(),
+            QStringLiteral("Excel 工作簿 (*.xlsx)"));
+        if (path.isEmpty()) {
+            dialog.reject();
+            return;
+        }
+        selectedPath = path;
+        dialog.accept();
+    });
+    QObject::connect(cancelButton, &QPushButton::clicked,
+                     &dialog, &QDialog::reject);
+
+    if (dialog.exec() != QDialog::Accepted) {
+        return QString();
+    }
+    return selectedPath;
+}
+
+void CoursePage::importCoursesFromExcel()
+{
+    if (!m_session || !Permissions::canEditCourses(*m_session)) {
+        return;
+    }
+    if (!m_store) {
+        showWarning(this, QStringLiteral("导入课程"),
+                    QStringLiteral("数据层不可用，无法导入课程"));
+        return;
+    }
+
+    const QString filePath = chooseImportExcelFile();
+    if (filePath.isEmpty()) {
+        // 取消或关闭文件对话框：不改数据。
+        return;
+    }
+    importCoursesFromFile(filePath);
+}
+
+bool CoursePage::importCoursesFromFile(const QString &filePath)
+{
+    if (!m_session || !Permissions::canEditCourses(*m_session)) {
+        return false;
+    }
+    if (!m_store) {
+        showWarning(this, QStringLiteral("导入课程"),
+                    QStringLiteral("数据层不可用，无法导入课程"));
+        return false;
+    }
+
+    std::vector<Course> records;
+    QString parseError;
+    if (!parseCourseWorkbook(filePath, &records, &parseError)) {
+        showWarning(this, QStringLiteral("导入课程失败"), parseError);
+        return false;
+    }
+
+    int inserted = 0;
+    int updated = 0;
+    int errorIndex = -1;
+    QString error;
+    if (!m_store->importCourses(records, &inserted, &updated,
+                                &errorIndex, &error)) {
+        QString message = error;
+        if (errorIndex >= 0) {
+            message = QStringLiteral("第 %1 行：%2")
+                          .arg(errorIndex + 2)
+                          .arg(error);
+        }
+        if (message.trimmed().isEmpty()) {
+            message = QStringLiteral("导入课程失败");
+        }
+        showWarning(this, QStringLiteral("导入课程失败"), message);
+        return false;
+    }
+
+    showInformation(this, QStringLiteral("导入课程完成"),
+                    QStringLiteral("新增 %1 条、更新 %2 条")
+                        .arg(inserted)
+                        .arg(updated));
+    return true;
 }

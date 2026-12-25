@@ -10,6 +10,7 @@
 #include <QJsonValue>
 #include <QSaveFile>
 #include <QSet>
+#include <QHash>
 
 #include <algorithm>
 #include <cmath>
@@ -458,6 +459,256 @@ bool DataStore::removeScore(const QString &studentId,
     }
 
     m_scores.erase(it);
+    emit changed();
+    return true;
+}
+
+bool DataStore::importStudents(const std::vector<Student> &students,
+                               int *inserted,
+                               int *updated,
+                               int *errorIndex,
+                               QString *error)
+{
+    if (error) {
+        error->clear();
+    }
+    if (inserted) {
+        *inserted = 0;
+    }
+    if (updated) {
+        *updated = 0;
+    }
+    if (errorIndex) {
+        *errorIndex = -1;
+    }
+    if (students.empty()) {
+        return setError(error, QStringLiteral("没有可导入的学生记录"));
+    }
+
+    std::vector<Student> candidates;
+    candidates.reserve(students.size());
+    QHash<QString, int> firstIndexes;
+    for (std::size_t i = 0; i < students.size(); ++i) {
+        Student candidate = normalized(students[i]);
+        if (!validateStudent(candidate, error)) {
+            if (errorIndex) {
+                *errorIndex = static_cast<int>(i);
+            }
+            return false;
+        }
+        const auto existing = firstIndexes.constFind(candidate.id);
+        if (existing != firstIndexes.cend()) {
+            if (errorIndex) {
+                *errorIndex = static_cast<int>(i);
+            }
+            return setError(
+                error,
+                QStringLiteral("学号重复：%1（首次出现在第 %2 条记录）")
+                    .arg(candidate.id)
+                    .arg(existing.value() + 1));
+        }
+        firstIndexes.insert(candidate.id, static_cast<int>(i));
+        candidates.push_back(candidate);
+    }
+
+    int insertedCount = 0;
+    int updatedCount = 0;
+    for (const Student &candidate : candidates) {
+        auto it = std::find_if(m_students.begin(), m_students.end(),
+                               [&candidate](const Student &item) {
+                                   return item.id == candidate.id;
+                               });
+        if (it == m_students.end()) {
+            m_students.push_back(candidate);
+            ++insertedCount;
+        } else {
+            it->name = candidate.name;
+            it->className = candidate.className;
+            it->major = candidate.major;
+            ++updatedCount;
+        }
+    }
+    if (inserted) {
+        *inserted = insertedCount;
+    }
+    if (updated) {
+        *updated = updatedCount;
+    }
+    emit changed();
+    return true;
+}
+
+bool DataStore::importCourses(const std::vector<Course> &courses,
+                              int *inserted,
+                              int *updated,
+                              int *errorIndex,
+                              QString *error)
+{
+    if (error) {
+        error->clear();
+    }
+    if (inserted) {
+        *inserted = 0;
+    }
+    if (updated) {
+        *updated = 0;
+    }
+    if (errorIndex) {
+        *errorIndex = -1;
+    }
+    if (courses.empty()) {
+        return setError(error, QStringLiteral("没有可导入的课程记录"));
+    }
+
+    std::vector<Course> candidates;
+    candidates.reserve(courses.size());
+    QHash<QString, int> firstIndexes;
+    for (std::size_t i = 0; i < courses.size(); ++i) {
+        Course candidate = normalized(courses[i]);
+        if (!validateCourse(candidate, error)) {
+            if (errorIndex) {
+                *errorIndex = static_cast<int>(i);
+            }
+            return false;
+        }
+        const auto existing = firstIndexes.constFind(candidate.id);
+        if (existing != firstIndexes.cend()) {
+            if (errorIndex) {
+                *errorIndex = static_cast<int>(i);
+            }
+            return setError(
+                error,
+                QStringLiteral("课程号重复：%1（首次出现在第 %2 条记录）")
+                    .arg(candidate.id)
+                    .arg(existing.value() + 1));
+        }
+        firstIndexes.insert(candidate.id, static_cast<int>(i));
+        candidates.push_back(candidate);
+    }
+
+    int insertedCount = 0;
+    int updatedCount = 0;
+    for (const Course &candidate : candidates) {
+        auto it = std::find_if(m_courses.begin(), m_courses.end(),
+                               [&candidate](const Course &item) {
+                                   return item.id == candidate.id;
+                               });
+        if (it == m_courses.end()) {
+            m_courses.push_back(candidate);
+            ++insertedCount;
+        } else {
+            it->name = candidate.name;
+            it->credit = candidate.credit;
+            it->usualWeight = candidate.usualWeight;
+            it->labWeight = candidate.labWeight;
+            it->midtermWeight = candidate.midtermWeight;
+            it->finalWeight = candidate.finalWeight;
+            ++updatedCount;
+        }
+    }
+    if (inserted) {
+        *inserted = insertedCount;
+    }
+    if (updated) {
+        *updated = updatedCount;
+    }
+    emit changed();
+    return true;
+}
+
+bool DataStore::importScores(const std::vector<ScoreRecord> &scores,
+                             int *inserted,
+                             int *updated,
+                             int *errorIndex,
+                             QString *error)
+{
+    if (error) {
+        error->clear();
+    }
+    if (inserted) {
+        *inserted = 0;
+    }
+    if (updated) {
+        *updated = 0;
+    }
+    if (errorIndex) {
+        *errorIndex = -1;
+    }
+    if (scores.empty()) {
+        return setError(error, QStringLiteral("没有可导入的成绩记录"));
+    }
+
+    std::vector<ScoreRecord> candidates;
+    candidates.reserve(scores.size());
+    QHash<QString, int> firstIndexes;
+    for (std::size_t i = 0; i < scores.size(); ++i) {
+        ScoreRecord candidate = normalized(scores[i]);
+        bool valid = true;
+        if (candidate.studentId.isEmpty()) {
+            valid = setError(error, QStringLiteral("学号不能为空"));
+        } else if (!findStudent(candidate.studentId)) {
+            valid = setError(
+                error,
+                QStringLiteral("未找到学号：%1").arg(candidate.studentId));
+        } else if (candidate.courseId.isEmpty()) {
+            valid = setError(error, QStringLiteral("课程号不能为空"));
+        } else if (!findCourse(candidate.courseId)) {
+            valid = setError(
+                error,
+                QStringLiteral("未找到课程号：%1").arg(candidate.courseId));
+        } else if (!validateScore(candidate, error)) {
+            valid = false;
+        }
+        if (!valid) {
+            if (errorIndex) {
+                *errorIndex = static_cast<int>(i);
+            }
+            return false;
+        }
+        const QString key = candidate.studentId + QChar(0x1f)
+            + candidate.courseId;
+        const auto existing = firstIndexes.constFind(key);
+        if (existing != firstIndexes.cend()) {
+            if (errorIndex) {
+                *errorIndex = static_cast<int>(i);
+            }
+            return setError(
+                error,
+                QStringLiteral("成绩记录重复：学号 %1，课程号 %2"
+                               "（首次出现在第 %3 条记录）")
+                    .arg(candidate.studentId, candidate.courseId)
+                    .arg(existing.value() + 1));
+        }
+        firstIndexes.insert(key, static_cast<int>(i));
+        candidates.push_back(candidate);
+    }
+
+    int insertedCount = 0;
+    int updatedCount = 0;
+    for (const ScoreRecord &candidate : candidates) {
+        auto it = std::find_if(
+            m_scores.begin(), m_scores.end(),
+            [&candidate](const ScoreRecord &item) {
+                return item.studentId == candidate.studentId
+                    && item.courseId == candidate.courseId;
+            });
+        if (it == m_scores.end()) {
+            m_scores.push_back(candidate);
+            ++insertedCount;
+        } else {
+            it->usual = candidate.usual;
+            it->lab = candidate.lab;
+            it->midterm = candidate.midterm;
+            it->finalExam = candidate.finalExam;
+            ++updatedCount;
+        }
+    }
+    if (inserted) {
+        *inserted = insertedCount;
+    }
+    if (updated) {
+        *updated = updatedCount;
+    }
     emit changed();
     return true;
 }

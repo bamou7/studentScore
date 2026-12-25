@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_AUTOMOC ON)
 
-find_package(Qt6 6.5 REQUIRED COMPONENTS Core Widgets Test)
+find_package(Qt6 6.5 REQUIRED COMPONENTS Core Widgets Network Test)
 
 set(PROJECT_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
 
@@ -19,6 +19,13 @@ add_executable(tst_session_access
     tst_session_access.cpp
     ../mainwindow.cpp
     ../mainwindow.h
+    ../dataexcel.cpp
+    ../dataexcel.h
+    ../appinfo.h
+    ../helpcontent.cpp
+    ../helpcontent.h
+    ../updatechecker.cpp
+    ../updatechecker.h
     ../roleselectdialog.cpp
     ../roleselectdialog.h
     "${PROJECT_ROOT}/common/src/datastore.cpp"
@@ -53,5 +60,6 @@ target_link_libraries(tst_session_access PRIVATE
     QXlsx::QXlsx
     Qt6::Core
     Qt6::Widgets
+    Qt6::Network
     Qt6::Test
 )

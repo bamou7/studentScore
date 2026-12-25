@@ -400,6 +400,8 @@ QWidget *QueryPage::createFilterBar()
 
     m_exportButton = new QPushButton(QStringLiteral("导出 Excel"), bar);
     m_exportButton->setObjectName(QStringLiteral("exportExcelButton"));
+    // v2.4 后续：导出统一移到主窗口“数据 → 导出数据”菜单，本页不再显示导出按钮。
+    m_exportButton->hide();
 
     topRow->addWidget(studentLabel);
     topRow->addWidget(m_studentFilter);
@@ -407,7 +409,6 @@ QWidget *QueryPage::createFilterBar()
     topRow->addWidget(m_courseFilter);
     topRow->addWidget(m_searchEdit, 1);
     topRow->addWidget(m_queryButton);
-    topRow->addWidget(m_exportButton);
 
     auto *rangeRow = new QHBoxLayout();
     rangeRow->setContentsMargins(0, 0, 0, 0);

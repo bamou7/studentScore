@@ -34,6 +34,25 @@ public:
                      const QString &courseId,
                      QString *error = nullptr);
 
+    // v2.4 Excel 导入：按主键存在则更新、不存在则新增，整批成功或整批不改。
+    // errorIndex 为失败记录在输入 vector 中的 0 基下标（非行号），成功或
+    // 整批级错误时为 -1；inserted/updated 仅在成功时写入。
+    bool importStudents(const std::vector<Student> &students,
+                        int *inserted = nullptr,
+                        int *updated = nullptr,
+                        int *errorIndex = nullptr,
+                        QString *error = nullptr);
+    bool importCourses(const std::vector<Course> &courses,
+                       int *inserted = nullptr,
+                       int *updated = nullptr,
+                       int *errorIndex = nullptr,
+                       QString *error = nullptr);
+    bool importScores(const std::vector<ScoreRecord> &scores,
+                      int *inserted = nullptr,
+                      int *updated = nullptr,
+                      int *errorIndex = nullptr,
+                      QString *error = nullptr);
+
     const Student *findStudent(const QString &id) const;
     const Course *findCourse(const QString &id) const;
     const ScoreRecord *findScore(const QString &studentId,

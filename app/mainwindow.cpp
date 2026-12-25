@@ -1,7 +1,10 @@
 #include "mainwindow.h"
 
+#include "appinfo.h"
 #include "coursepage.h"
+#include "dataexcel.h"
 #include "datastore.h"
+#include "helpcontent.h"
 #include "permissions.h"
 #include "querypage.h"
 #include "roleselectdialog.h"
@@ -11,6 +14,9 @@
 
 #include <QAction>
 #include <QCoreApplication>
+#include <QDesktopServices>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QFileInfo>
 #include <QKeySequence>
@@ -18,8 +24,12 @@
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QPushButton>
 #include <QStatusBar>
 #include <QTabWidget>
+#include <QTextBrowser>
+#include <QUrl>
+#include <QVBoxLayout>
 
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
@@ -46,6 +56,7 @@ MainWindow::MainWindow(QWidget *parent)
 
     createDataActions();
     createSessionActions();
+    createHelpActions();
     initializeData();
 
     connect(m_store, &DataStore::changed,
@@ -130,6 +141,63 @@ void MainWindow::createDataActions()
     m_dataMenu->setObjectName(QStringLiteral("dataMenu"));
     m_dataMenu->addAction(m_saveAction);
     m_dataMenu->addAction(m_reloadAction);
+    m_dataEditSeparator = m_dataMenu->addSeparator();
+
+    m_importMenu = m_dataMenu->addMenu(QStringLiteral("导入数据"));
+    m_importMenu->setObjectName(QStringLiteral("importDataMenu"));
+    m_exportMenu = m_dataMenu->addMenu(QStringLiteral("导出数据"));
+    m_exportMenu->setObjectName(QStringLiteral("exportDataMenu"));
+
+    auto addImportAction = [this](QMenu *menu,
+                                  const QString &text,
+                                  const QString &objectName,
+                                  const QString &shortcut,
+                                  DataExcel::Kind kind) {
+        auto *action = new QAction(text, this);
+        action->setObjectName(objectName);
+        action->setShortcut(QKeySequence(shortcut));
+        action->setToolTip(QStringLiteral("%1（%2）").arg(text, shortcut));
+        connect(action, &QAction::triggered, this, [this, kind]() {
+            DataExcel::importInteractive(this, m_store, m_session, kind);
+        });
+        menu->addAction(action);
+        return action;
+    };
+    auto addExportAction = [this](QMenu *menu,
+                                  const QString &text,
+                                  const QString &objectName,
+                                  const QString &shortcut,
+                                  DataExcel::Kind kind) {
+        auto *action = new QAction(text, this);
+        action->setObjectName(objectName);
+        action->setShortcut(QKeySequence(shortcut));
+        action->setToolTip(QStringLiteral("%1（%2）").arg(text, shortcut));
+        connect(action, &QAction::triggered, this, [this, kind]() {
+            DataExcel::exportInteractive(this, m_store, m_session, kind);
+        });
+        menu->addAction(action);
+        return action;
+    };
+
+    // 连续数字快捷键便于记忆：Ctrl+Alt+1/2/3 导入，Ctrl+Alt+4/5/6 导出。
+    m_importStudentsAction = addImportAction(
+        m_importMenu, QStringLiteral("导入学生"), QStringLiteral("importStudentsAction"),
+        QStringLiteral("Ctrl+Alt+1"), DataExcel::Kind::Students);
+    m_importCoursesAction = addImportAction(
+        m_importMenu, QStringLiteral("导入课程"), QStringLiteral("importCoursesAction"),
+        QStringLiteral("Ctrl+Alt+2"), DataExcel::Kind::Courses);
+    m_importScoresAction = addImportAction(
+        m_importMenu, QStringLiteral("导入成绩"), QStringLiteral("importScoresAction"),
+        QStringLiteral("Ctrl+Alt+3"), DataExcel::Kind::Scores);
+    m_exportStudentsAction = addExportAction(
+        m_exportMenu, QStringLiteral("导出学生"), QStringLiteral("exportStudentsAction"),
+        QStringLiteral("Ctrl+Alt+4"), DataExcel::Kind::Students);
+    m_exportCoursesAction = addExportAction(
+        m_exportMenu, QStringLiteral("导出课程"), QStringLiteral("exportCoursesAction"),
+        QStringLiteral("Ctrl+Alt+5"), DataExcel::Kind::Courses);
+    m_exportScoresAction = addExportAction(
+        m_exportMenu, QStringLiteral("导出成绩"), QStringLiteral("exportScoresAction"),
+        QStringLiteral("Ctrl+Alt+6"), DataExcel::Kind::Scores);
 }
 
 void MainWindow::createSessionActions()
@@ -150,6 +218,241 @@ void MainWindow::createSessionActions()
     sessionMenu->setObjectName(QStringLiteral("sessionMenu"));
     sessionMenu->addAction(switchAction);
     sessionMenu->addAction(quitAction);
+}
+
+void MainWindow::createHelpActions()
+{
+    m_updateChecker = new UpdateChecker(this);
+    m_helpMenu = menuBar()->addMenu(QStringLiteral("帮助(&H)"));
+    m_helpMenu->setObjectName(QStringLiteral("helpMenu"));
+
+    m_userGuideAction = new QAction(QStringLiteral("使用说明"), this);
+    m_userGuideAction->setObjectName(QStringLiteral("userGuideAction"));
+    m_userGuideAction->setShortcut(QKeySequence(Qt::Key_F1));
+    m_userGuideAction->setToolTip(QStringLiteral("打开软件使用说明（F1）"));
+    connect(m_userGuideAction, &QAction::triggered,
+            this, &MainWindow::showUserGuide);
+    m_helpMenu->addAction(m_userGuideAction);
+
+    m_importFormatHelpMenu =
+        m_helpMenu->addMenu(QStringLiteral("导入格式说明"));
+    m_importFormatHelpMenu->setObjectName(QStringLiteral("importFormatHelpMenu"));
+    auto addFormatHelp = [this](const QString &text,
+                                const QString &objectName,
+                                DataExcel::Kind kind) {
+        auto *action = new QAction(text, this);
+        action->setObjectName(objectName);
+        connect(action, &QAction::triggered, this, [this, kind]() {
+            showImportFormatHelp(kind);
+        });
+        m_importFormatHelpMenu->addAction(action);
+        return action;
+    };
+    m_helpStudentsFormatAction = addFormatHelp(
+        QStringLiteral("学生信息格式"),
+        QStringLiteral("helpStudentsFormatAction"),
+        DataExcel::Kind::Students);
+    m_helpCoursesFormatAction = addFormatHelp(
+        QStringLiteral("课程信息格式"),
+        QStringLiteral("helpCoursesFormatAction"),
+        DataExcel::Kind::Courses);
+    m_helpScoresFormatAction = addFormatHelp(
+        QStringLiteral("成绩格式"),
+        QStringLiteral("helpScoresFormatAction"),
+        DataExcel::Kind::Scores);
+
+    m_helpMenu->addSeparator();
+    m_checkUpdatesAction = new QAction(QStringLiteral("检查更新…"), this);
+    m_checkUpdatesAction->setObjectName(QStringLiteral("checkUpdatesAction"));
+    m_checkUpdatesAction->setToolTip(
+        QStringLiteral("从 GitHub Releases 检查最新版本"));
+    connect(m_checkUpdatesAction, &QAction::triggered, this, [this]() {
+        checkForUpdates(true);
+    });
+    m_helpMenu->addAction(m_checkUpdatesAction);
+
+    m_aboutAction = new QAction(QStringLiteral("关于…"), this);
+    m_aboutAction->setObjectName(QStringLiteral("aboutAction"));
+    m_aboutAction->setToolTip(QStringLiteral("查看版本、作者和项目信息"));
+    connect(m_aboutAction, &QAction::triggered,
+            this, &MainWindow::showAboutDialog);
+    m_helpMenu->addAction(m_aboutAction);
+}
+
+void MainWindow::showUserGuide()
+{
+    QDialog dialog(this);
+    dialog.setObjectName(QStringLiteral("userGuideDialog"));
+    dialog.setWindowTitle(QStringLiteral("使用说明"));
+    dialog.resize(920, 700);
+
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *browser = new QTextBrowser(&dialog);
+    browser->setObjectName(QStringLiteral("helpBrowser"));
+    browser->setOpenExternalLinks(true);
+    browser->setHtml(HelpContent::userGuideHtml());
+    layout->addWidget(browser);
+
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
+    buttons->setObjectName(QStringLiteral("helpDialogButtonBox"));
+    if (QPushButton *closeButton =
+            buttons->button(QDialogButtonBox::Close)) {
+        closeButton->setObjectName(QStringLiteral("helpDialogCloseButton"));
+        closeButton->setText(QStringLiteral("关闭"));
+    }
+    connect(buttons, &QDialogButtonBox::rejected,
+            &dialog, &QDialog::reject);
+    layout->addWidget(buttons);
+    dialog.exec();
+}
+
+void MainWindow::showImportFormatHelp(DataExcel::Kind kind)
+{
+    QString text = DataExcel::formatHint(kind);
+    text += QStringLiteral(
+        "\n\n自动识别：在前 20 行内查找表头，列顺序不限，"
+        "可识别常见别名；多余列自动忽略。"
+        "\n缺少必需列、同一字段重复、空行或数据无效时整批不导入，已有数据不会改变。");
+    QMessageBox::information(
+        this,
+        QStringLiteral("导入%1格式").arg(DataExcel::kindName(kind)),
+        text);
+}
+
+void MainWindow::showAboutDialog()
+{
+    QDialog dialog(this);
+    dialog.setObjectName(QStringLiteral("aboutDialog"));
+    dialog.setWindowTitle(QStringLiteral("关于"));
+    dialog.setModal(true);
+    dialog.setMinimumWidth(500);
+
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *title = new QLabel(
+        QStringLiteral("<h2 style='color:#1f4e78;'>%1</h2>").arg(AppInfo::productName()),
+        &dialog);
+    title->setTextFormat(Qt::RichText);
+    layout->addWidget(title);
+
+    auto *body = new QLabel(&dialog);
+    body->setObjectName(QStringLiteral("aboutTextLabel"));
+    body->setTextFormat(Qt::RichText);
+    body->setWordWrap(true);
+    body->setTextInteractionFlags(Qt::TextBrowserInteraction);
+    body->setOpenExternalLinks(true);
+    body->setText(QStringLiteral(
+        "<p><b>版本：</b>v%1</p>"
+        "<p><b>作者：</b><a href='%2'>%3</a><br>"
+        "<b>项目主页：</b><a href='%4'>%4</a><br>"
+        "<b>发布页面：</b><a href='%5'>%5</a></p>"
+        "<p><b>功能：</b>学生、课程、成绩管理，学业预警，"
+        "查询统计与 Excel 导入/导出。</p>"
+        "<p><b>更新：</b>程序启动后会自动检查 GitHub 上的最新正式版，"
+        "也可以在“帮助 → 检查更新…”中手动检查。检查只读取版本信息，"
+        "不会自动下载或安装程序。</p>"
+        "<p style='color:#666666;'>基于 Qt 6 构建；QXlsx（MIT）用于 .xlsx 读写。</p>")
+        .arg(AppInfo::version().toHtmlEscaped(),
+             AppInfo::authorUrl().toHtmlEscaped(),
+             AppInfo::authorName().toHtmlEscaped(),
+             AppInfo::repositoryUrl().toHtmlEscaped(),
+             AppInfo::releasesUrl().toHtmlEscaped()));
+    layout->addWidget(body);
+
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
+    buttons->setObjectName(QStringLiteral("aboutDialogButtonBox"));
+    if (QPushButton *closeButton =
+            buttons->button(QDialogButtonBox::Close)) {
+        closeButton->setObjectName(QStringLiteral("aboutDialogCloseButton"));
+        closeButton->setText(QStringLiteral("关闭"));
+    }
+    connect(buttons, &QDialogButtonBox::rejected,
+            &dialog, &QDialog::reject);
+    layout->addWidget(buttons);
+    dialog.exec();
+}
+
+void MainWindow::checkForUpdatesSilently()
+{
+    checkForUpdates(false);
+}
+
+void MainWindow::checkForUpdates(bool manual)
+{
+    if (!m_updateChecker) {
+        m_updateChecker = new UpdateChecker(this);
+    }
+    if (m_updateChecker->isBusy()) {
+        if (manual) {
+            statusBar()->showMessage(QStringLiteral("正在检查更新，请稍候…"), 3000);
+        }
+        return;
+    }
+    if (m_checkUpdatesAction) {
+        m_checkUpdatesAction->setEnabled(false);
+    }
+    if (manual) {
+        statusBar()->showMessage(QStringLiteral("正在检查更新…"), 5000);
+    }
+    m_updateChecker->checkLatest([this, manual](const UpdateCheckResult &result) {
+        if (m_checkUpdatesAction) {
+            m_checkUpdatesAction->setEnabled(true);
+        }
+        if (manual) {
+            statusBar()->showMessage(
+                result.ok ? QStringLiteral("更新检查完成")
+                          : QStringLiteral("更新检查失败"),
+                3000);
+        }
+        presentUpdateResult(result, manual);
+    });
+}
+
+void MainWindow::presentUpdateResult(const UpdateCheckResult &result,
+                                     bool manual)
+{
+    if (!result.ok) {
+        if (manual) {
+            QMessageBox::warning(
+                this, QStringLiteral("检查更新失败"),
+                result.error.isEmpty()
+                    ? QStringLiteral("暂时无法检查更新，请稍后重试。")
+                    : result.error);
+        }
+        // 自动检查失败时保持安静，不打断正常使用。
+        return;
+    }
+    if (!result.updateAvailable) {
+        if (manual) {
+            QMessageBox::information(
+                this, QStringLiteral("检查更新"),
+                QStringLiteral("当前已是最新版本（v%1）。").arg(AppInfo::version()));
+        }
+        return;
+    }
+
+    QString notes = result.releaseNotes.trimmed();
+    if (notes.isEmpty()) {
+        notes = QStringLiteral("本次发布没有附带更新说明。");
+    } else if (notes.size() > 1200) {
+        notes = notes.left(1200) + QStringLiteral("…");
+    }
+    QMessageBox box(this);
+    box.setWindowTitle(QStringLiteral("发现新版本"));
+    box.setIcon(QMessageBox::Information);
+    box.setText(QStringLiteral("发现新版本 v%1（当前版本 v%2）")
+                    .arg(result.latestVersion, AppInfo::version()));
+    box.setInformativeText(QStringLiteral("更新说明：\n%1").arg(notes));
+    QPushButton *openButton = box.addButton(
+        QStringLiteral("打开发布页面"), QMessageBox::ActionRole);
+    openButton->setObjectName(QStringLiteral("openReleasesButton"));
+    box.addButton(QMessageBox::Close);
+    box.setDefaultButton(openButton);
+    box.exec();
+    if (box.clickedButton() == openButton) {
+        QDesktopServices::openUrl(QUrl(result.releasePageUrl.isEmpty()
+                                           ? AppInfo::releasesUrl()
+                                           : result.releasePageUrl));
+    }
 }
 
 void MainWindow::initializeData()
@@ -252,8 +555,48 @@ void MainWindow::updateActionVisibility()
     if (m_reloadAction) {
         m_reloadAction->setVisible(canSave);
     }
+    if (m_dataEditSeparator) {
+        m_dataEditSeparator->setVisible(canSave);
+    }
+
+    auto applyAction = [this](QAction *action,
+                              DataExcel::Kind kind,
+                              bool import) {
+        if (!action) {
+            return;
+        }
+        const bool allowed = m_hasSession
+            && (import ? DataExcel::canImport(m_session, kind)
+                       : DataExcel::canExport(m_session, kind));
+        action->setVisible(allowed);
+        action->setEnabled(allowed);
+    };
+    applyAction(m_importStudentsAction, DataExcel::Kind::Students, true);
+    applyAction(m_importCoursesAction, DataExcel::Kind::Courses, true);
+    applyAction(m_importScoresAction, DataExcel::Kind::Scores, true);
+    applyAction(m_exportStudentsAction, DataExcel::Kind::Students, false);
+    applyAction(m_exportCoursesAction, DataExcel::Kind::Courses, false);
+    applyAction(m_exportScoresAction, DataExcel::Kind::Scores, false);
+
+    if (m_importMenu) {
+        const bool canImportAny = m_importStudentsAction->isVisible()
+            || m_importCoursesAction->isVisible()
+            || m_importScoresAction->isVisible();
+        m_importMenu->menuAction()->setVisible(canImportAny);
+        m_importMenu->menuAction()->setEnabled(canImportAny);
+    }
+    if (m_exportMenu) {
+        const bool canExportAny = m_exportStudentsAction->isVisible()
+            || m_exportCoursesAction->isVisible()
+            || m_exportScoresAction->isVisible();
+        m_exportMenu->menuAction()->setVisible(canExportAny);
+        m_exportMenu->menuAction()->setEnabled(canExportAny);
+    }
     if (m_dataMenu) {
-        m_dataMenu->menuAction()->setVisible(canSave);
+        // 学生没有保存/导入权限，但仍可在“数据 → 导出数据 → 导出成绩”导出本人成绩。
+        const bool canUseDataMenu = m_hasSession
+            && (canSave || (m_exportMenu && m_exportMenu->menuAction()->isVisible()));
+        m_dataMenu->menuAction()->setVisible(canUseDataMenu);
     }
 }
 
@@ -370,8 +713,9 @@ bool MainWindow::seedDemoData(QString *error)
 
     return addDemoScore(QStringLiteral("20260001"), QStringLiteral("C001"),
                         80.0, 85.0, 70.0, 90.0)
+        // 张三的高等数学低于及格线、但加权平均仍高于预警线：单独一门不及格 → 黄色预警。
         && addDemoScore(QStringLiteral("20260001"), QStringLiteral("C002"),
-                        75.0, 0.0, 65.0, 78.0)
+                        60.0, 0.0, 50.0, 55.0)
         && addDemoScore(QStringLiteral("20260002"), QStringLiteral("C001"),
                         70.0, 60.0, 55.0, 65.0)
         && addDemoScore(QStringLiteral("20260002"), QStringLiteral("C002"),

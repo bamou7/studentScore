@@ -30,6 +30,7 @@ public slots:
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
     void showEvent(QShowEvent *event) override;
+    virtual QString chooseImportFile();
 
 private:
     void fitColumnsToContents();
@@ -41,6 +42,7 @@ private:
     void addStudent();
     void editSelectedStudent();
     void deleteSelectedStudent();
+    void importStudents();
 
     QString selectedStudentId() const;
     QStringList selectedStudentIds() const;
@@ -58,6 +60,7 @@ private:
     QPushButton *m_deleteButton = nullptr;
     QPushButton *m_clearSearchButton = nullptr;
     QPushButton *m_multiSelectButton = nullptr;
+    QPushButton *m_importButton = nullptr;
     bool m_multiSelectMode = false;
     bool m_updatingChecks = false;
     bool m_userAdjustedColumns = false;

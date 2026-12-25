@@ -6,8 +6,11 @@
 
 #include <QAbstractButton>
 #include <QApplication>
+#include <QCoreApplication>
 #include <QDialog>
+#include <QDir>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QFontMetrics>
 #include <QHeaderView>
 #include <QLabel>
@@ -21,6 +24,8 @@
 #include <QTimer>
 
 #include <functional>
+
+#include <xlsxdocument.h>
 
 namespace {
 
@@ -50,6 +55,48 @@ const UserSession &counselorSession()
         return value;
     }();
     return session;
+}
+
+UserSession makeSession(UserRole role)
+{
+    UserSession value;
+    value.role = role;
+    value.displayName = QStringLiteral("导入测试身份");
+    return value;
+}
+
+QString importTestDirectory()
+{
+    const QString directory =
+        QDir(QCoreApplication::applicationDirPath())
+            .filePath(QStringLiteral("import_test_files"));
+    QDir().mkpath(directory);
+    return directory;
+}
+
+QString importTestPath(const QString &fileName)
+{
+    return QDir(importTestDirectory()).filePath(fileName);
+}
+
+bool writeImportWorkbook(const QString &filePath,
+                         const QList<QList<QVariant>> &rows)
+{
+    QFile::remove(filePath);
+    QXlsx::Document document;
+    for (int row = 0; row < rows.size(); ++row) {
+        const QList<QVariant> &values = rows.at(row);
+        for (int column = 0; column < values.size(); ++column) {
+            const QVariant &value = values.at(column);
+            if (!value.isValid()) {
+                continue;
+            }
+            if (!document.write(row + 1, column + 1, value)) {
+                return false;
+            }
+        }
+    }
+    return document.saveAs(filePath);
 }
 
 QLineEdit *lineEdit(QWidget *root, const QString &name)
@@ -204,6 +251,25 @@ private:
 
 } // namespace
 
+class TestStudentPage : public StudentPage
+{
+public:
+    TestStudentPage(DataStore *store, const UserSession &session)
+        : StudentPage(store, session)
+    {
+    }
+
+    QString nextImportFile;
+    int chooseImportFileCalls = 0;
+
+protected:
+    QString chooseImportFile() override
+    {
+        ++chooseImportFileCalls;
+        return nextImportFile;
+    }
+};
+
 class StudentPageTest : public QObject
 {
     Q_OBJECT
@@ -235,6 +301,21 @@ private slots:
     void multiSelectDeleteReportsFailures();
     void columnWidthsCanBeAdjustedAndSurviveRefresh();
     void defaultColumnWidthsFitContentUntilUserResizes();
+    void importCreatesNewStudentsWithHintAndLeadingZeros();
+    void importUpdatesExistingAndAddsNew();
+    void importRejectsInvalidHeaders();
+    void importRejectsExtraDataColumn();
+    void importRejectsEmptyAndNoDataFiles();
+    void importRejectsBlankRows();
+    void importRejectsMissingFields();
+    void importRejectsDuplicateIdsAtomically();
+    void importRejectsUnreadableFiles();
+    void importCancelDoesNotChangeData();
+    void importTeacherHasNoEntryAndIsBlocked();
+    void importAllowedForEditableRoles_data();
+    void importAllowedForEditableRoles();
+    void importAcceptsNumericCellAsStudentId();
+    void importRejectsInvalidCellType();
 
 private:
     bool addStudent(const QString &id,
@@ -251,6 +332,9 @@ private:
     Qt::CheckState checkState(int row) const;
     QStringList selectedIds() const;
     void enterMultiSelect();
+    void recreatePage(const UserSession &session);
+    void expectImportMessage(const QString &filePath,
+                             const QStringList &messageParts);
 
     void expectDialogOk(const QString &id,
                         const QString &name,
@@ -263,7 +347,8 @@ private:
                                     QMessageBox::StandardButton button);
 
     DataStore *m_store = nullptr;
-    StudentPage *m_page = nullptr;
+    TestStudentPage *m_page = nullptr;
+    UserSession m_activeSession;
     ModalDriver m_driver;
 };
 
@@ -271,7 +356,7 @@ void StudentPageTest::init()
 {
     m_driver.reset();
     m_store = new DataStore;
-    m_page = new StudentPage(m_store, counselorSession());
+    m_page = new TestStudentPage(m_store, counselorSession());
     m_page->resize(1100, 640);
     m_page->show();
     QTest::qWait(20);
@@ -293,6 +378,31 @@ void StudentPageTest::cleanup()
     delete m_store;
     m_store = nullptr;
     QApplication::processEvents();
+}
+
+void StudentPageTest::recreatePage(const UserSession &session)
+{
+    m_driver.reset();
+    delete m_page;
+    m_page = nullptr;
+    // 页面保存 const UserSession*，测试必须让会话对象活过页面。
+    m_activeSession = session;
+    m_page = new TestStudentPage(m_store, m_activeSession);
+    m_page->resize(1100, 640);
+    m_page->show();
+    QTest::qWait(20);
+}
+
+void StudentPageTest::expectImportMessage(const QString &filePath,
+                                          const QStringList &messageParts)
+{
+    QPushButton *button = pageButton(QStringLiteral("importStudentsButton"));
+    QVERIFY(button);
+    m_page->nextImportFile = filePath;
+    m_page->chooseImportFileCalls = 0;
+    expectMessageBoxContaining(messageParts, QMessageBox::Ok);
+    button->click();
+    QVERIFY2(m_driver.wait(), "导入学生 Excel 的提示框流程未完成");
 }
 
 bool StudentPageTest::addStudent(const QString &id,
@@ -401,14 +511,19 @@ void StudentPageTest::expectMessageBox(const QString &mustContain,
     m_driver.add(isMessageBox, [mustContain, button](QWidget *widget) {
         auto *box = qobject_cast<QMessageBox *>(widget);
         QVERIFY(box);
-        if (!mustContain.isEmpty()) {
-            QVERIFY2(box->text().contains(mustContain),
-                     qPrintable(QStringLiteral("消息框文字不符：%1")
-                                    .arg(box->text())));
-        }
+        const QString text = box->text();
         QAbstractButton *target = box->button(button);
-        QVERIFY2(target, "消息框按钮不存在");
+        if (!target) {
+            box->accept();
+            QFAIL("消息框按钮不存在");
+        }
+        // 先关闭对话框，再校验文字，避免校验失败后模态 exec 一直阻塞。
         target->click();
+        if (!mustContain.isEmpty()) {
+            QVERIFY2(text.contains(mustContain),
+                     qPrintable(QStringLiteral("消息框文字不符：%1")
+                                    .arg(text)));
+        }
     });
 }
 
@@ -419,14 +534,18 @@ void StudentPageTest::expectMessageBoxContaining(
     m_driver.add(isMessageBox, [parts, button](QWidget *widget) {
         auto *box = qobject_cast<QMessageBox *>(widget);
         QVERIFY(box);
-        for (const QString &part : parts) {
-            QVERIFY2(box->text().contains(part),
-                     qPrintable(QStringLiteral("消息框文字缺少“%1”：%2")
-                                    .arg(part, box->text())));
-        }
+        const QString text = box->text();
         QAbstractButton *target = box->button(button);
-        QVERIFY2(target, "消息框按钮不存在");
+        if (!target) {
+            box->accept();
+            QFAIL("消息框按钮不存在");
+        }
         target->click();
+        for (const QString &part : parts) {
+            QVERIFY2(text.contains(part),
+                     qPrintable(QStringLiteral("消息框文字缺少“%1”：%2")
+                                    .arg(part, text)));
+        }
     });
 }
 
@@ -856,14 +975,14 @@ void StudentPageTest::multiSelectToggleEnablesCheckboxColumn()
     QVERIFY(t->isColumnHidden(kSelectColumn));
     QCOMPARE(t->selectionMode(), QAbstractItemView::SingleSelection);
     QVERIFY(edit->isEnabled());
-    QVERIFY(deleteButton->text().contains(QStringLiteral("删除选中学生")));
+    QCOMPARE(deleteButton->text(), QStringLiteral("删除"));
 
     multi->click();
     QVERIFY(multi->isChecked());
     QVERIFY(!t->isColumnHidden(kSelectColumn));
     QCOMPARE(t->selectionMode(), QAbstractItemView::ExtendedSelection);
     QVERIFY(!edit->isEnabled());
-    QVERIFY(deleteButton->text().contains(QStringLiteral("删除所选学生")));
+    QCOMPARE(deleteButton->text(), QStringLiteral("删除"));
 
     QLabel *countLabel =
         m_page->findChild<QLabel *>(QStringLiteral("studentCountLabel"));
@@ -875,7 +994,7 @@ void StudentPageTest::multiSelectToggleEnablesCheckboxColumn()
     QVERIFY(t->isColumnHidden(kSelectColumn));
     QCOMPARE(t->selectionMode(), QAbstractItemView::SingleSelection);
     QVERIFY(edit->isEnabled());
-    QVERIFY(deleteButton->text().contains(QStringLiteral("删除选中学生")));
+    QCOMPARE(deleteButton->text(), QStringLiteral("删除"));
 }
 
 void StudentPageTest::multiSelectCheckboxClicksAccumulate()
@@ -1184,6 +1303,570 @@ void StudentPageTest::defaultColumnWidthsFitContentUntilUserResizes()
     QCOMPARE(t->columnWidth(kNameColumn), nameAfterFit);
     QCOMPARE(t->columnWidth(kClassColumn), classAfterFit);
     QCOMPARE(t->columnWidth(kMajorColumn), majorAfterFit);
+}
+
+void StudentPageTest::importCreatesNewStudentsWithHintAndLeadingZeros()
+{
+    QPushButton *button = pageButton(QStringLiteral("importStudentsButton"));
+    QVERIFY(button);
+    QCOMPARE(button->text(), QStringLiteral("导入"));
+    QVERIFY(button->isVisible());
+    QVERIFY(button->isEnabled());
+
+    // 格式提示不再常驻页面，而是在点击“导入”后出现的窗口顶部显示。
+    QVERIFY(m_page->findChild<QLabel *>(
+                QStringLiteral("importFormatHintLabel")) == nullptr);
+
+    const QString path = importTestPath(QStringLiteral("valid_new.xlsx"));
+    const QList<QList<QVariant>> rows{
+        QList<QVariant>{QStringLiteral(" 学号 "), QStringLiteral("姓名 "),
+                        QStringLiteral(" 班级"), QStringLiteral("专业 ")},
+        QList<QVariant>{QStringLiteral(" 00123 "), QStringLiteral(" 张三 "),
+                        QStringLiteral(" 计科2401 "),
+                        QStringLiteral(" 计算机科学与技术 ")},
+        QList<QVariant>{QStringLiteral("20260002"), QStringLiteral("李四"),
+                        QStringLiteral("软工2401"), QStringLiteral("软件工程")},
+    };
+    QVERIFY(writeImportWorkbook(path, rows));
+
+    QSignalSpy spy(m_store, &DataStore::changed);
+    expectImportMessage(path, QStringList{
+        QStringLiteral("新增 2 条、更新 0 条")
+    });
+    QCOMPARE(m_page->chooseImportFileCalls, 1);
+    QCOMPARE(spy.count(), 1);
+    QCOMPARE(m_store->students().size(), std::size_t(2));
+
+    const Student *leadingZero = m_store->findStudent(QStringLiteral("00123"));
+    QVERIFY(leadingZero);
+    QCOMPARE(leadingZero->name, QStringLiteral("张三"));
+    QCOMPARE(leadingZero->className, QStringLiteral("计科2401"));
+    QCOMPARE(leadingZero->major, QStringLiteral("计算机科学与技术"));
+    const Student *second = m_store->findStudent(QStringLiteral("20260002"));
+    QVERIFY(second);
+    QCOMPARE(second->name, QStringLiteral("李四"));
+
+    QCOMPARE(table()->rowCount(), 2);
+    QCOMPARE(cell(0, kIdColumn), QStringLiteral("00123"));
+    QCOMPARE(cell(0, kNameColumn), QStringLiteral("张三"));
+    QCOMPARE(cell(1, kIdColumn), QStringLiteral("20260002"));
+    QCOMPARE(cell(1, kNameColumn), QStringLiteral("李四"));
+}
+
+void StudentPageTest::importUpdatesExistingAndAddsNew()
+{
+    QVERIFY(addStudent(QStringLiteral("20260001"), QStringLiteral("张三")));
+    QVERIFY(addStudent(QStringLiteral("20260009"), QStringLiteral("王五"),
+                       QStringLiteral("软工2401"), QStringLiteral("软件工程")));
+
+    const QString path = importTestPath(QStringLiteral("valid_update.xlsx"));
+    const QList<QList<QVariant>> rows{
+        QList<QVariant>{QStringLiteral("学号"), QStringLiteral("姓名"),
+                        QStringLiteral("班级"), QStringLiteral("专业")},
+        QList<QVariant>{QStringLiteral("20260001"), QStringLiteral("张三丰"),
+                        QStringLiteral("软工2402"), QStringLiteral("软件工程")},
+        QList<QVariant>{QStringLiteral("20260003"), QStringLiteral("赵六"),
+                        QStringLiteral("计科2402"),
+                        QStringLiteral("计算机科学与技术")},
+    };
+    QVERIFY(writeImportWorkbook(path, rows));
+
+    QSignalSpy spy(m_store, &DataStore::changed);
+    expectImportMessage(path, QStringList{
+        QStringLiteral("新增 1 条、更新 1 条")
+    });
+    QCOMPARE(spy.count(), 1);
+    QCOMPARE(m_store->students().size(), std::size_t(3));
+
+    const Student *updated = m_store->findStudent(QStringLiteral("20260001"));
+    QVERIFY(updated);
+    QCOMPARE(updated->id, QStringLiteral("20260001"));
+    QCOMPARE(updated->name, QStringLiteral("张三丰"));
+    QCOMPARE(updated->className, QStringLiteral("软工2402"));
+    QCOMPARE(updated->major, QStringLiteral("软件工程"));
+    const Student *untouched = m_store->findStudent(QStringLiteral("20260009"));
+    QVERIFY(untouched);
+    QCOMPARE(untouched->name, QStringLiteral("王五"));
+    const Student *added = m_store->findStudent(QStringLiteral("20260003"));
+    QVERIFY(added);
+    QCOMPARE(added->name, QStringLiteral("赵六"));
+    QCOMPARE(added->className, QStringLiteral("计科2402"));
+
+    QCOMPARE(table()->rowCount(), 3);
+    QCOMPARE(cell(0, kIdColumn), QStringLiteral("20260001"));
+    QCOMPARE(cell(0, kNameColumn), QStringLiteral("张三丰"));
+    QCOMPARE(cell(1, kNameColumn), QStringLiteral("王五"));
+    QCOMPARE(cell(2, kIdColumn), QStringLiteral("20260003"));
+    QCOMPARE(cell(2, kNameColumn), QStringLiteral("赵六"));
+}
+
+void StudentPageTest::importRejectsInvalidHeaders()
+{
+    QVERIFY(addStudent(QStringLiteral("20260001"), QStringLiteral("张三")));
+    QSignalSpy spy(m_store, &DataStore::changed);
+
+    auto expectHeaderRejected = [this, &spy](
+                                    const QString &fileName,
+                                    const QList<QList<QVariant>> &rows) {
+        const QString path = importTestPath(fileName);
+        QVERIFY2(writeImportWorkbook(path, rows), qPrintable(fileName));
+        expectImportMessage(
+            path,
+            QStringList{QStringLiteral("第 1 行"),
+                        QStringLiteral("期望表头"),
+                        QStringLiteral("学号 | 姓名 | 班级 | 专业")});
+        QCOMPARE(spy.count(), 0);
+        QCOMPARE(m_store->students().size(), std::size_t(1));
+    };
+
+    expectHeaderRejected(
+        QStringLiteral("header_missing.xlsx"),
+        QList<QList<QVariant>>{
+            QList<QVariant>{QStringLiteral("学号"), QStringLiteral("姓名"),
+                            QStringLiteral("班级")},
+            QList<QVariant>{QStringLiteral("20260010"), QStringLiteral("新人"),
+                            QStringLiteral("计科2401"),
+                            QStringLiteral("计算机科学与技术")},
+        });
+
+    expectHeaderRejected(
+        QStringLiteral("header_renamed.xlsx"),
+        QList<QList<QVariant>>{
+            QList<QVariant>{QStringLiteral("学号"), QStringLiteral("学生姓名"),
+                            QStringLiteral("班级"), QStringLiteral("专业")},
+            QList<QVariant>{QStringLiteral("20260010"), QStringLiteral("新人"),
+                            QStringLiteral("计科2401"),
+                            QStringLiteral("计算机科学与技术")},
+        });
+
+    expectHeaderRejected(
+        QStringLiteral("header_reordered.xlsx"),
+        QList<QList<QVariant>>{
+            QList<QVariant>{QStringLiteral("姓名"), QStringLiteral("学号"),
+                            QStringLiteral("班级"), QStringLiteral("专业")},
+            QList<QVariant>{QStringLiteral("新人"), QStringLiteral("20260010"),
+                            QStringLiteral("计科2401"),
+                            QStringLiteral("计算机科学与技术")},
+        });
+
+    expectHeaderRejected(
+        QStringLiteral("header_extra.xlsx"),
+        QList<QList<QVariant>>{
+            QList<QVariant>{QStringLiteral("学号"), QStringLiteral("姓名"),
+                            QStringLiteral("班级"), QStringLiteral("专业"),
+                            QStringLiteral("备注")},
+            QList<QVariant>{QStringLiteral("20260010"), QStringLiteral("新人"),
+                            QStringLiteral("计科2401"),
+                            QStringLiteral("计算机科学与技术"),
+                            QStringLiteral("无")},
+        });
+
+    const Student *student = m_store->findStudent(QStringLiteral("20260001"));
+    QVERIFY(student);
+    QCOMPARE(student->name, QStringLiteral("张三"));
+    QCOMPARE(table()->rowCount(), 1);
+}
+
+void StudentPageTest::importRejectsExtraDataColumn()
+{
+    QVERIFY(addStudent(QStringLiteral("20260001"), QStringLiteral("张三")));
+    QSignalSpy spy(m_store, &DataStore::changed);
+
+    const QString path = importTestPath(QStringLiteral("extra_data_column.xlsx"));
+    const QList<QList<QVariant>> rows{
+        QList<QVariant>{QStringLiteral("学号"), QStringLiteral("姓名"),
+                        QStringLiteral("班级"), QStringLiteral("专业")},
+        QList<QVariant>{QStringLiteral("20260010"), QStringLiteral("新人"),
+                        QStringLiteral("计科2401"),
+                        QStringLiteral("计算机科学与技术"),
+                        QStringLiteral("备注内容")},
+    };
+    QVERIFY(writeImportWorkbook(path, rows));
+
+    expectImportMessage(
+        path,
+        QStringList{QStringLiteral("第 2 行"), QStringLiteral("多出第 5 列"),
+                    QStringLiteral("期望表头"),
+                    QStringLiteral("学号 | 姓名 | 班级 | 专业")});
+    QCOMPARE(spy.count(), 0);
+    QCOMPARE(m_store->students().size(), std::size_t(1));
+    QVERIFY(!m_store->findStudent(QStringLiteral("20260010")));
+}
+
+void StudentPageTest::importRejectsEmptyAndNoDataFiles()
+{
+    QVERIFY(addStudent(QStringLiteral("20260001"), QStringLiteral("张三")));
+    QSignalSpy spy(m_store, &DataStore::changed);
+
+    // 0 字节文件：无法读取。
+    const QString zeroPath = importTestPath(QStringLiteral("zero_bytes.xlsx"));
+    {
+        QFile file(zeroPath);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.close();
+    }
+    expectImportMessage(zeroPath, QStringList{
+        QStringLiteral("无法读取 Excel 文件")
+    });
+    QCOMPARE(spy.count(), 0);
+    QCOMPARE(m_store->students().size(), std::size_t(1));
+
+    // 有效但完全空白的工作簿。
+    const QString emptyPath =
+        importTestPath(QStringLiteral("empty_workbook.xlsx"));
+    QVERIFY(writeImportWorkbook(emptyPath, QList<QList<QVariant>>{}));
+    expectImportMessage(emptyPath, QStringList{
+        QStringLiteral("期望表头"),
+        QStringLiteral("学号 | 姓名 | 班级 | 专业")
+    });
+    QCOMPARE(spy.count(), 0);
+    QCOMPARE(m_store->students().size(), std::size_t(1));
+
+    // 只有表头，没有数据行。
+    const QString headerOnlyPath =
+        importTestPath(QStringLiteral("header_only.xlsx"));
+    const QList<QList<QVariant>> headerOnlyRows{
+        QList<QVariant>{QStringLiteral("学号"), QStringLiteral("姓名"),
+                        QStringLiteral("班级"), QStringLiteral("专业")},
+    };
+    QVERIFY(writeImportWorkbook(headerOnlyPath, headerOnlyRows));
+    expectImportMessage(headerOnlyPath, QStringList{
+        QStringLiteral("没有可读取的数据行"), QStringLiteral("期望表头")
+    });
+    QCOMPARE(spy.count(), 0);
+    QCOMPARE(m_store->students().size(), std::size_t(1));
+}
+
+void StudentPageTest::importRejectsBlankRows()
+{
+    QVERIFY(addStudent(QStringLiteral("20260001"), QStringLiteral("张三")));
+    QSignalSpy spy(m_store, &DataStore::changed);
+
+    const QString gapPath = importTestPath(QStringLiteral("blank_row_gap.xlsx"));
+    const QList<QList<QVariant>> gapRows{
+        QList<QVariant>{QStringLiteral("学号"), QStringLiteral("姓名"),
+                        QStringLiteral("班级"), QStringLiteral("专业")},
+        QList<QVariant>{QStringLiteral("20260010"), QStringLiteral("新人"),
+                        QStringLiteral("计科2401"),
+                        QStringLiteral("计算机科学与技术")},
+        QList<QVariant>(),
+        QList<QVariant>{QStringLiteral("20260011"), QStringLiteral("另一个"),
+                        QStringLiteral("软工2401"), QStringLiteral("软件工程")},
+    };
+    QVERIFY(writeImportWorkbook(gapPath, gapRows));
+    expectImportMessage(gapPath, QStringList{
+        QStringLiteral("第 3 行"), QStringLiteral("空白行"),
+        QStringLiteral("期望表头")
+    });
+    QCOMPARE(spy.count(), 0);
+    QCOMPARE(m_store->students().size(), std::size_t(1));
+    QVERIFY(!m_store->findStudent(QStringLiteral("20260010")));
+    QVERIFY(!m_store->findStudent(QStringLiteral("20260011")));
+
+    const QString trailingPath =
+        importTestPath(QStringLiteral("blank_row_trailing.xlsx"));
+    const QList<QList<QVariant>> trailingRows{
+        QList<QVariant>{QStringLiteral("学号"), QStringLiteral("姓名"),
+                        QStringLiteral("班级"), QStringLiteral("专业")},
+        QList<QVariant>{QStringLiteral("20260010"), QStringLiteral("新人"),
+                        QStringLiteral("计科2401"),
+                        QStringLiteral("计算机科学与技术")},
+        QList<QVariant>{QStringLiteral(""), QStringLiteral(""),
+                        QStringLiteral(""), QStringLiteral("")},
+    };
+    QVERIFY(writeImportWorkbook(trailingPath, trailingRows));
+    expectImportMessage(trailingPath, QStringList{
+        QStringLiteral("第 3 行"), QStringLiteral("空白行"),
+        QStringLiteral("期望表头")
+    });
+    QCOMPARE(spy.count(), 0);
+    QCOMPARE(m_store->students().size(), std::size_t(1));
+    QVERIFY(!m_store->findStudent(QStringLiteral("20260010")));
+}
+
+void StudentPageTest::importRejectsMissingFields()
+{
+    QVERIFY(addStudent(QStringLiteral("20260001"), QStringLiteral("张三")));
+    QSignalSpy spy(m_store, &DataStore::changed);
+    const QStringList headers{
+        QStringLiteral("学号"), QStringLiteral("姓名"),
+        QStringLiteral("班级"), QStringLiteral("专业")};
+
+    for (int missing = 0; missing < 4; ++missing) {
+        const QString path = importTestPath(
+            QStringLiteral("missing_field_%1.xlsx").arg(missing));
+        QList<QVariant> data{
+            QStringLiteral("20260010"), QStringLiteral("新人"),
+            QStringLiteral("计科2401"), QStringLiteral("计算机科学与技术")};
+        if (missing == 0) {
+            data[missing] = QStringLiteral("   ");
+        } else {
+            data[missing] = QVariant();
+        }
+        const QList<QList<QVariant>> rows{
+            QList<QVariant>{headers.at(0), headers.at(1), headers.at(2),
+                            headers.at(3)},
+            data,
+        };
+        QVERIFY2(writeImportWorkbook(path, rows),
+                 qPrintable(QStringLiteral("missing field %1").arg(missing)));
+        expectImportMessage(
+            path,
+            QStringList{QStringLiteral("第 2 行"),
+                        QStringLiteral("“%1”：不能为空")
+                            .arg(headers.at(missing)),
+                        QStringLiteral("期望表头")});
+        QCOMPARE(spy.count(), 0);
+        QCOMPARE(m_store->students().size(), std::size_t(1));
+        QVERIFY(!m_store->findStudent(QStringLiteral("20260010")));
+    }
+
+    // 前面一行合法、后面一行缺字段：整批都不导入。
+    const QString atomicPath =
+        importTestPath(QStringLiteral("missing_field_atomic.xlsx"));
+    const QList<QList<QVariant>> atomicRows{
+        QList<QVariant>{QStringLiteral("学号"), QStringLiteral("姓名"),
+                        QStringLiteral("班级"), QStringLiteral("专业")},
+        QList<QVariant>{QStringLiteral("20260010"), QStringLiteral("新人"),
+                        QStringLiteral("计科2401"),
+                        QStringLiteral("计算机科学与技术")},
+        QList<QVariant>{QStringLiteral("20260011"), QStringLiteral("另一个"),
+                        QVariant(), QStringLiteral("软件工程")},
+    };
+    QVERIFY(writeImportWorkbook(atomicPath, atomicRows));
+    expectImportMessage(
+        atomicPath,
+        QStringList{QStringLiteral("第 3 行"),
+                    QStringLiteral("“班级”：不能为空"),
+                    QStringLiteral("期望表头")});
+    QCOMPARE(spy.count(), 0);
+    QCOMPARE(m_store->students().size(), std::size_t(1));
+    QVERIFY(!m_store->findStudent(QStringLiteral("20260010")));
+    QVERIFY(!m_store->findStudent(QStringLiteral("20260011")));
+}
+
+void StudentPageTest::importRejectsDuplicateIdsAtomically()
+{
+    QVERIFY(addStudent(QStringLiteral("20260001"), QStringLiteral("张三")));
+    QSignalSpy spy(m_store, &DataStore::changed);
+
+    const QString path = importTestPath(QStringLiteral("duplicate_ids.xlsx"));
+    const QList<QList<QVariant>> rows{
+        QList<QVariant>{QStringLiteral("学号"), QStringLiteral("姓名"),
+                        QStringLiteral("班级"), QStringLiteral("专业")},
+        QList<QVariant>{QStringLiteral("20260001"), QStringLiteral("张三丰"),
+                        QStringLiteral("软工2402"), QStringLiteral("软件工程")},
+        QList<QVariant>{QStringLiteral("20260001"), QStringLiteral("李四"),
+                        QStringLiteral("计科2402"),
+                        QStringLiteral("计算机科学与技术")},
+        QList<QVariant>{QStringLiteral("20260002"), QStringLiteral("赵六"),
+                        QStringLiteral("计科2401"),
+                        QStringLiteral("计算机科学与技术")},
+    };
+    QVERIFY(writeImportWorkbook(path, rows));
+    expectImportMessage(
+        path,
+        QStringList{QStringLiteral("第 3 行"), QStringLiteral("学号重复"),
+                    QStringLiteral("20260001")});
+
+    QCOMPARE(spy.count(), 0);
+    QCOMPARE(m_store->students().size(), std::size_t(1));
+    const Student *student = m_store->findStudent(QStringLiteral("20260001"));
+    QVERIFY(student);
+    QCOMPARE(student->name, QStringLiteral("张三"));
+    QCOMPARE(student->className, QStringLiteral("计科2401"));
+    QCOMPARE(student->major, QStringLiteral("计算机科学与技术"));
+    QVERIFY(!m_store->findStudent(QStringLiteral("20260002")));
+    QCOMPARE(table()->rowCount(), 1);
+    QCOMPARE(cell(0, kNameColumn), QStringLiteral("张三"));
+}
+
+void StudentPageTest::importRejectsUnreadableFiles()
+{
+    QVERIFY(addStudent(QStringLiteral("20260001"), QStringLiteral("张三")));
+    QSignalSpy spy(m_store, &DataStore::changed);
+
+    const QString missingPath =
+        importTestPath(QStringLiteral("not_exists.xlsx"));
+    QFile::remove(missingPath);
+    expectImportMessage(missingPath, QStringList{
+        QStringLiteral("无法读取 Excel 文件")
+    });
+    QCOMPARE(spy.count(), 0);
+    QCOMPARE(m_store->students().size(), std::size_t(1));
+
+    const QString corruptPath =
+        importTestPath(QStringLiteral("corrupt_content.xlsx"));
+    {
+        QFile file(corruptPath);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("this is not an xlsx workbook");
+        file.close();
+    }
+    expectImportMessage(corruptPath, QStringList{
+        QStringLiteral("无法读取 Excel 文件")
+    });
+    QCOMPARE(spy.count(), 0);
+    QCOMPARE(m_store->students().size(), std::size_t(1));
+
+    const QString wrongExtensionPath =
+        importTestPath(QStringLiteral("students.xls"));
+    const QList<QList<QVariant>> rows{
+        QList<QVariant>{QStringLiteral("学号"), QStringLiteral("姓名"),
+                        QStringLiteral("班级"), QStringLiteral("专业")},
+        QList<QVariant>{QStringLiteral("20260010"), QStringLiteral("新人"),
+                        QStringLiteral("计科2401"),
+                        QStringLiteral("计算机科学与技术")},
+    };
+    QVERIFY(writeImportWorkbook(wrongExtensionPath, rows));
+    expectImportMessage(wrongExtensionPath, QStringList{
+        QStringLiteral("只支持 .xlsx"), QStringLiteral("期望表头")
+    });
+    QCOMPARE(spy.count(), 0);
+    QCOMPARE(m_store->students().size(), std::size_t(1));
+}
+
+void StudentPageTest::importCancelDoesNotChangeData()
+{
+    QVERIFY(addStudent(QStringLiteral("20260001"), QStringLiteral("张三")));
+    QPushButton *button = pageButton(QStringLiteral("importStudentsButton"));
+    QVERIFY(button);
+
+    QSignalSpy spy(m_store, &DataStore::changed);
+    m_page->nextImportFile = QString();
+    m_page->chooseImportFileCalls = 0;
+    button->click();
+    QTest::qWait(30);
+
+    QCOMPARE(m_page->chooseImportFileCalls, 1);
+    QCOMPARE(spy.count(), 0);
+    QCOMPARE(m_store->students().size(), std::size_t(1));
+    QVERIFY(QApplication::activeModalWidget() == nullptr);
+    QCOMPARE(table()->rowCount(), 1);
+}
+
+void StudentPageTest::importTeacherHasNoEntryAndIsBlocked()
+{
+    recreatePage(makeSession(UserRole::Teacher));
+    QVERIFY(addStudent(QStringLiteral("20260001"), QStringLiteral("张三")));
+
+    QPushButton *button = pageButton(QStringLiteral("importStudentsButton"));
+    QVERIFY(button);
+    QVERIFY(button->isHidden());
+    QVERIFY(!button->isVisible());
+
+    QVERIFY(m_page->findChild<QLabel *>(
+                QStringLiteral("importFormatHintLabel")) == nullptr);
+
+    const QString path = importTestPath(QStringLiteral("teacher_blocked.xlsx"));
+    const QList<QList<QVariant>> rows{
+        QList<QVariant>{QStringLiteral("学号"), QStringLiteral("姓名"),
+                        QStringLiteral("班级"), QStringLiteral("专业")},
+        QList<QVariant>{QStringLiteral("20260010"), QStringLiteral("新人"),
+                        QStringLiteral("计科2401"),
+                        QStringLiteral("计算机科学与技术")},
+    };
+    QVERIFY(writeImportWorkbook(path, rows));
+    QSignalSpy spy(m_store, &DataStore::changed);
+    m_page->nextImportFile = path;
+    m_page->chooseImportFileCalls = 0;
+
+    // 即使绕过界面直接触发隐藏按钮的点击，处理函数开头的权限检查也必须拦住。
+    button->click();
+    QTest::qWait(30);
+    QCOMPARE(m_page->chooseImportFileCalls, 0);
+    QCOMPARE(spy.count(), 0);
+    QCOMPARE(m_store->students().size(), std::size_t(1));
+    QVERIFY(!m_store->findStudent(QStringLiteral("20260010")));
+    QVERIFY(QApplication::activeModalWidget() == nullptr);
+}
+
+void StudentPageTest::importAllowedForEditableRoles_data()
+{
+    QTest::addColumn<int>("role");
+    QTest::newRow("辅导员") << static_cast<int>(UserRole::Counselor);
+    QTest::newRow("管理员") << static_cast<int>(UserRole::Admin);
+}
+
+void StudentPageTest::importAllowedForEditableRoles()
+{
+    QFETCH(int, role);
+    recreatePage(makeSession(static_cast<UserRole>(role)));
+
+    QPushButton *button = pageButton(QStringLiteral("importStudentsButton"));
+    QVERIFY(button);
+    QVERIFY(button->isVisible());
+    QVERIFY(button->isEnabled());
+    QVERIFY(m_page->findChild<QLabel *>(
+                QStringLiteral("importFormatHintLabel")) == nullptr);
+
+    const QString path =
+        importTestPath(QStringLiteral("role_%1.xlsx").arg(role));
+    const QList<QList<QVariant>> rows{
+        QList<QVariant>{QStringLiteral("学号"), QStringLiteral("姓名"),
+                        QStringLiteral("班级"), QStringLiteral("专业")},
+        QList<QVariant>{QStringLiteral("20260001"), QStringLiteral("张三"),
+                        QStringLiteral("计科2401"),
+                        QStringLiteral("计算机科学与技术")},
+    };
+    QVERIFY(writeImportWorkbook(path, rows));
+
+    QSignalSpy spy(m_store, &DataStore::changed);
+    expectImportMessage(path, QStringList{
+        QStringLiteral("新增 1 条、更新 0 条")
+    });
+    QCOMPARE(m_page->chooseImportFileCalls, 1);
+    QCOMPARE(spy.count(), 1);
+    QCOMPARE(m_store->students().size(), std::size_t(1));
+    QVERIFY(m_store->findStudent(QStringLiteral("20260001")));
+    QCOMPARE(table()->rowCount(), 1);
+    QCOMPARE(cell(0, kIdColumn), QStringLiteral("20260001"));
+}
+
+void StudentPageTest::importAcceptsNumericCellAsStudentId()
+{
+    const QString path = importTestPath(QStringLiteral("numeric_id.xlsx"));
+    const QList<QList<QVariant>> rows{
+        QList<QVariant>{QStringLiteral("学号"), QStringLiteral("姓名"),
+                        QStringLiteral("班级"), QStringLiteral("专业")},
+        QList<QVariant>{QVariant(20260077.0), QStringLiteral("钱七"),
+                        QStringLiteral("计科2401"),
+                        QStringLiteral("计算机科学与技术")},
+    };
+    QVERIFY(writeImportWorkbook(path, rows));
+
+    expectImportMessage(path, QStringList{
+        QStringLiteral("新增 1 条、更新 0 条")
+    });
+    QCOMPARE(m_store->students().size(), std::size_t(1));
+    const Student *student = m_store->findStudent(QStringLiteral("20260077"));
+    QVERIFY(student);
+    QCOMPARE(student->name, QStringLiteral("钱七"));
+    QCOMPARE(table()->rowCount(), 1);
+    QCOMPARE(cell(0, kIdColumn), QStringLiteral("20260077"));
+}
+
+void StudentPageTest::importRejectsInvalidCellType()
+{
+    QVERIFY(addStudent(QStringLiteral("20260001"), QStringLiteral("张三")));
+    QSignalSpy spy(m_store, &DataStore::changed);
+
+    const QString path = importTestPath(QStringLiteral("invalid_cell_type.xlsx"));
+    const QList<QList<QVariant>> rows{
+        QList<QVariant>{QStringLiteral("学号"), QStringLiteral("姓名"),
+                        QStringLiteral("班级"), QStringLiteral("专业")},
+        QList<QVariant>{QStringLiteral("20260010"), QStringLiteral("新人"),
+                        QStringLiteral("计科2401"), QVariant(true)},
+    };
+    QVERIFY(writeImportWorkbook(path, rows));
+    expectImportMessage(
+        path,
+        QStringList{QStringLiteral("第 2 行"),
+                    QStringLiteral("“专业”：不能为布尔值"),
+                    QStringLiteral("期望表头")});
+    QCOMPARE(spy.count(), 0);
+    QCOMPARE(m_store->students().size(), std::size_t(1));
+    QVERIFY(!m_store->findStudent(QStringLiteral("20260010")));
 }
 
 QTEST_MAIN(StudentPageTest)

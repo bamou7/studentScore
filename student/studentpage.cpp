@@ -9,6 +9,7 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QEvent>
+#include <QFileDialog>
 #include <QFontMetrics>
 #include <QFormLayout>
 #include <QHBoxLayout>
@@ -26,6 +27,11 @@
 #include <QTableWidgetItem>
 #include <QTimer>
 #include <QVBoxLayout>
+
+#include <xlsxcell.h>
+#include <xlsxdocument.h>
+
+#include <cmath>
 
 namespace {
 
@@ -184,6 +190,304 @@ QStringList rowValues(const Student &student)
                        student.major};
 }
 
+QStringList studentHeaderNames()
+{
+    return QStringList{QStringLiteral("学号"), QStringLiteral("姓名"),
+                       QStringLiteral("班级"), QStringLiteral("专业")};
+}
+
+QString studentHeaderNote()
+{
+    return QStringLiteral("期望表头：学号 | 姓名 | 班级 | 专业");
+}
+
+QString studentImportHintText()
+{
+    return QStringLiteral(
+        "第1行表头：学号 | 姓名 | 班级 | 专业\n"
+        "第2行起：每行1名学生，4列均必填\n"
+        "示例：20260001 | 张三 | 计科2401 | 计算机科学与技术");
+}
+
+QString importTextFromNumber(double number)
+{
+    if (!std::isfinite(number)) {
+        return QString();
+    }
+    if (std::floor(number) == number && std::fabs(number) < 1e15) {
+        return QString::number(static_cast<qlonglong>(number));
+    }
+    return QString::number(number, 'g', 15);
+}
+
+QString importDisplayText(const QVariant &value)
+{
+    if (!value.isValid() || value.isNull()) {
+        return QString();
+    }
+    switch (value.typeId()) {
+    case QMetaType::QString:
+        return value.toString().trimmed();
+    case QMetaType::Double:
+    case QMetaType::Float:
+        return importTextFromNumber(value.toDouble());
+    case QMetaType::Bool:
+        return value.toBool() ? QStringLiteral("TRUE") : QStringLiteral("FALSE");
+    default:
+        return value.toString().trimmed();
+    }
+}
+
+bool importCellIsBlank(QXlsx::Worksheet *sheet, int row, int column)
+{
+    if (!sheet) {
+        return true;
+    }
+    const std::shared_ptr<QXlsx::Cell> cell = sheet->cellAt(row, column);
+    if (!cell) {
+        return true;
+    }
+    if (cell->cellType() == QXlsx::Cell::ErrorType) {
+        return false;
+    }
+    const QVariant value = cell->readValue();
+    if (!value.isValid() || value.isNull()) {
+        return true;
+    }
+    if (value.typeId() == QMetaType::QString) {
+        return value.toString().trimmed().isEmpty();
+    }
+    return false;
+}
+
+QString importCellText(QXlsx::Worksheet *sheet, int row, int column)
+{
+    if (!sheet) {
+        return QString();
+    }
+    const std::shared_ptr<QXlsx::Cell> cell = sheet->cellAt(row, column);
+    if (!cell) {
+        return QString();
+    }
+    return importDisplayText(cell->readValue());
+}
+
+bool readImportTextCell(QXlsx::Worksheet *sheet, int row, int column,
+                        QString *text, QString *reason)
+{
+    text->clear();
+    if (!sheet) {
+        return true;
+    }
+    const std::shared_ptr<QXlsx::Cell> cell = sheet->cellAt(row, column);
+    if (!cell) {
+        return true;
+    }
+    if (cell->cellType() == QXlsx::Cell::ErrorType) {
+        *reason = QStringLiteral("单元格为错误值");
+        return false;
+    }
+
+    const QVariant value = cell->readValue();
+    if (!value.isValid() || value.isNull()) {
+        return true;
+    }
+    switch (value.typeId()) {
+    case QMetaType::QString:
+    case QMetaType::Int:
+    case QMetaType::UInt:
+    case QMetaType::LongLong:
+    case QMetaType::ULongLong:
+        *text = value.toString().trimmed();
+        return true;
+    case QMetaType::Double:
+    case QMetaType::Float:
+        *text = importTextFromNumber(value.toDouble());
+        return !text->isEmpty();
+    case QMetaType::Bool:
+        *reason = QStringLiteral("不能为布尔值");
+        return false;
+    case QMetaType::QDate:
+    case QMetaType::QTime:
+    case QMetaType::QDateTime:
+        *reason = QStringLiteral("不能为日期或时间");
+        return false;
+    default:
+        *reason = QStringLiteral("必须为文本或数字");
+        return false;
+    }
+}
+
+bool readStudentsFromWorkbook(const QString &filePath,
+                              std::vector<Student> *records,
+                              QString *error)
+{
+    records->clear();
+    if (error) {
+        error->clear();
+    }
+
+    QXlsx::Document document(filePath);
+    if (!document.isLoadPackage()) {
+        if (error) {
+            *error = QStringLiteral(
+                "无法读取 Excel 文件：文件为空、已损坏或不是有效的 .xlsx 工作簿。");
+        }
+        return false;
+    }
+
+    QXlsx::Worksheet *sheet = nullptr;
+    const QStringList sheetNames = document.sheetNames();
+    for (int index = 0; index < sheetNames.size(); ++index) {
+        if (document.selectSheet(index)) {
+            sheet = document.currentWorksheet();
+            if (sheet) {
+                break;
+            }
+        }
+    }
+    if (!sheet) {
+        if (error) {
+            *error = QStringLiteral("Excel 文件中没有可读取的工作表。");
+        }
+        return false;
+    }
+
+    const QXlsx::CellRange dimension = sheet->dimension();
+    if (!dimension.isValid() || dimension.lastRow() < 1
+        || dimension.lastColumn() < 1) {
+        if (error) {
+            *error = QStringLiteral("Excel 文件为空或没有可读取的数据。\n%1")
+                         .arg(studentHeaderNote());
+        }
+        return false;
+    }
+
+    const int scanLastColumn = qMax(dimension.lastColumn(), 4);
+    const QStringList expectedHeaders = studentHeaderNames();
+
+    // 第 1 行必须是完全一致的四列表头（只忽略首尾空白）。
+    bool headerOk = true;
+    for (int column = 1; column <= expectedHeaders.size(); ++column) {
+        if (importCellText(sheet, 1, column) != expectedHeaders.at(column - 1)) {
+            headerOk = false;
+        }
+    }
+    for (int column = 5; column <= scanLastColumn; ++column) {
+        if (!importCellIsBlank(sheet, 1, column)) {
+            headerOk = false;
+        }
+    }
+    if (!headerOk) {
+        int lastNonBlankHeader = 0;
+        for (int column = 1; column <= scanLastColumn; ++column) {
+            if (!importCellIsBlank(sheet, 1, column)) {
+                lastNonBlankHeader = column;
+            }
+        }
+        QStringList actualParts;
+        const int displayColumns = qMax(4, lastNonBlankHeader);
+        for (int column = 1; column <= displayColumns; ++column) {
+            QString text = importCellText(sheet, 1, column);
+            if (text.isEmpty()) {
+                text = QStringLiteral("（空）");
+            }
+            actualParts.append(text);
+        }
+        if (error) {
+            *error = QStringLiteral(
+                         "第 1 行表头错误：%1；实际表头：%2。")
+                         .arg(studentHeaderNote(),
+                              actualParts.join(QStringLiteral(" | ")));
+        }
+        return false;
+    }
+
+    if (dimension.lastRow() < 2) {
+        if (error) {
+            *error = QStringLiteral(
+                         "没有可读取的数据行：第 2 行起每行应为 1 名学生。\n%1")
+                         .arg(studentHeaderNote());
+        }
+        return false;
+    }
+
+    for (int row = 2; row <= dimension.lastRow(); ++row) {
+        bool rowHasContent = false;
+        for (int column = 1; column <= scanLastColumn; ++column) {
+            if (!importCellIsBlank(sheet, row, column)) {
+                rowHasContent = true;
+                break;
+            }
+        }
+        if (!rowHasContent) {
+            if (error) {
+                *error = QStringLiteral(
+                             "第 %1 行为空白行：第 2 行起每行应为 1 名学生，4 列均必填。\n%2")
+                             .arg(row)
+                             .arg(studentHeaderNote());
+            }
+            return false;
+        }
+
+        for (int column = 5; column <= scanLastColumn; ++column) {
+            if (!importCellIsBlank(sheet, row, column)) {
+                if (error) {
+                    *error = QStringLiteral(
+                                 "第 %1 行：多出第 %2 列的数据“%3”，学生导入只接受 4 列。\n%4")
+                                 .arg(row)
+                                 .arg(column)
+                                 .arg(importCellText(sheet, row, column),
+                                      studentHeaderNote());
+                }
+                return false;
+            }
+        }
+
+        QStringList texts;
+        for (int column = 1; column <= 4; ++column) {
+            QString text;
+            QString reason;
+            if (!readImportTextCell(sheet, row, column, &text, &reason)) {
+                if (error) {
+                    *error = QStringLiteral("第 %1 行，“%2”：%3。\n%4")
+                                 .arg(row)
+                                 .arg(expectedHeaders.at(column - 1), reason,
+                                      studentHeaderNote());
+                }
+                return false;
+            }
+            if (text.isEmpty()) {
+                if (error) {
+                    *error = QStringLiteral(
+                                 "第 %1 行，“%2”：不能为空（4 列均必填）。\n%3")
+                                 .arg(row)
+                                 .arg(expectedHeaders.at(column - 1),
+                                      studentHeaderNote());
+                }
+                return false;
+            }
+            texts.append(text);
+        }
+
+        Student student;
+        student.id = texts.at(0);
+        student.name = texts.at(1);
+        student.className = texts.at(2);
+        student.major = texts.at(3);
+        records->push_back(student);
+    }
+
+    if (records->empty()) {
+        if (error) {
+            *error = QStringLiteral("没有可读取的数据行。\n%1")
+                         .arg(studentHeaderNote());
+        }
+        return false;
+    }
+    return true;
+}
+
 int measuredColumnWidth(const QTableWidget *table, int column)
 {
     const QHeaderView *header = table->horizontalHeader();
@@ -236,10 +540,10 @@ StudentPage::StudentPage(DataStore *store,
     m_clearSearchButton = new QPushButton(QStringLiteral("清除搜索"), this);
     m_clearSearchButton->setObjectName(QStringLiteral("clearStudentSearchButton"));
 
-    m_addButton = new QPushButton(QStringLiteral("新增学生"), this);
+    m_addButton = new QPushButton(QStringLiteral("新增"), this);
     m_addButton->setObjectName(QStringLiteral("addStudentButton"));
 
-    m_editButton = new QPushButton(QStringLiteral("编辑选中学生"), this);
+    m_editButton = new QPushButton(QStringLiteral("编辑"), this);
     m_editButton->setObjectName(QStringLiteral("editStudentButton"));
 
     m_multiSelectButton = new QPushButton(QStringLiteral("多选"), this);
@@ -248,8 +552,13 @@ StudentPage::StudentPage(DataStore *store,
     m_multiSelectButton->setToolTip(
         QStringLiteral("开启后显示复选框，可勾选多个学生；支持 Shift/Ctrl 选择多行"));
 
-    m_deleteButton = new QPushButton(QStringLiteral("删除选中学生"), this);
+    m_deleteButton = new QPushButton(QStringLiteral("删除"), this);
     m_deleteButton->setObjectName(QStringLiteral("deleteStudentButton"));
+
+    m_importButton = new QPushButton(QStringLiteral("导入"), this);
+    m_importButton->setObjectName(QStringLiteral("importStudentsButton"));
+    // v2.4 后续：导入统一移到主窗口“数据 → 导入数据”菜单，本页不再显示导入按钮。
+    m_importButton->hide();
 
     toolLayout->addWidget(searchLabel);
     toolLayout->addWidget(m_searchEdit, 1);
@@ -304,6 +613,8 @@ StudentPage::StudentPage(DataStore *store,
             this, &StudentPage::setMultiSelectMode);
     connect(m_deleteButton, &QPushButton::clicked,
             this, &StudentPage::deleteSelectedStudent);
+    connect(m_importButton, &QPushButton::clicked,
+            this, &StudentPage::importStudents);
 
     connect(m_table, &QTableWidget::itemSelectionChanged,
             this, &StudentPage::onSelectionChanged);
@@ -317,6 +628,7 @@ StudentPage::StudentPage(DataStore *store,
         m_editButton->hide();
         m_multiSelectButton->hide();
         m_deleteButton->hide();
+        m_importButton->hide();
         m_table->setToolTip(QStringLiteral("当前身份只能查看学生信息，不能新增、编辑或删除。"));
     }
 
@@ -327,6 +639,7 @@ StudentPage::StudentPage(DataStore *store,
         m_editButton->setEnabled(false);
         m_deleteButton->setEnabled(false);
         m_multiSelectButton->setEnabled(false);
+        m_importButton->setEnabled(false);
     }
 
     refresh();
@@ -553,9 +866,6 @@ void StudentPage::setMultiSelectMode(bool enabled)
         if (m_editButton) {
             m_editButton->setEnabled(false);
         }
-        if (m_deleteButton) {
-            m_deleteButton->setText(QStringLiteral("删除所选学生"));
-        }
         m_table->setFocus();
     } else {
         m_table->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -566,9 +876,6 @@ void StudentPage::setMultiSelectMode(bool enabled)
         }
         if (m_editButton) {
             m_editButton->setEnabled(m_store != nullptr);
-        }
-        if (m_deleteButton) {
-            m_deleteButton->setText(QStringLiteral("删除选中学生"));
         }
     }
 
@@ -754,6 +1061,124 @@ void StudentPage::deleteSelectedStudent()
             QStringLiteral("以下学生未能删除：\n%1")
                 .arg(failures.join(QLatin1Char('\n'))));
     }
+}
+
+QString StudentPage::chooseImportFile()
+{
+    QDialog dialog(this);
+    dialog.setObjectName(QStringLiteral("importStudentsDialog"));
+    dialog.setWindowTitle(QStringLiteral("导入学生 Excel"));
+    dialog.setModal(true);
+    dialog.setMinimumWidth(600);
+
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *heading = new QLabel(QStringLiteral("请按以下行列格式准备 .xlsx 文件："), &dialog);
+    heading->setStyleSheet(QStringLiteral("font-weight: bold;"));
+    layout->addWidget(heading);
+
+    auto *hint = new QLabel(studentImportHintText(), &dialog);
+    hint->setObjectName(QStringLiteral("importFormatHintLabel"));
+    hint->setTextFormat(Qt::PlainText);
+    hint->setWordWrap(true);
+    hint->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    layout->addWidget(hint);
+
+    auto *note = new QLabel(
+        QStringLiteral("只读取 .xlsx 的第一张工作表；第 1 行为表头，第 2 行起为数据。"
+                       "表格的“选择”复选框列不是导入列。"),
+        &dialog);
+    note->setWordWrap(true);
+    note->setStyleSheet(QStringLiteral("color: #555555;"));
+    layout->addWidget(note);
+
+    auto *buttonRow = new QHBoxLayout;
+    buttonRow->addStretch(1);
+    auto *chooseButton = new QPushButton(QStringLiteral("选择 Excel 文件…"), &dialog);
+    chooseButton->setObjectName(QStringLiteral("chooseImportFileButton"));
+    chooseButton->setDefault(true);
+    auto *cancelButton = new QPushButton(QStringLiteral("取消"), &dialog);
+    cancelButton->setObjectName(QStringLiteral("cancelImportFileButton"));
+    buttonRow->addWidget(chooseButton);
+    buttonRow->addWidget(cancelButton);
+    layout->addLayout(buttonRow);
+
+    QString selectedPath;
+    QObject::connect(chooseButton, &QPushButton::clicked, &dialog,
+                     [&dialog, &selectedPath]() {
+        const QString path = QFileDialog::getOpenFileName(
+            &dialog,
+            QStringLiteral("选择学生 Excel 文件"),
+            QString(),
+            QStringLiteral("Excel 工作簿 (*.xlsx)"));
+        if (path.isEmpty()) {
+            // 取消文件选择时一并关闭格式提示窗口，避免留下无响应的窗口。
+            dialog.reject();
+            return;
+        }
+        selectedPath = path;
+        dialog.accept();
+    });
+    QObject::connect(cancelButton, &QPushButton::clicked,
+                     &dialog, &QDialog::reject);
+
+    if (dialog.exec() != QDialog::Accepted) {
+        return QString();
+    }
+    return selectedPath;
+}
+
+void StudentPage::importStudents()
+{
+    if (!m_store || !m_session
+        || !Permissions::canEditStudents(*m_session)) {
+        return;
+    }
+
+    const QString filePath = chooseImportFile();
+    if (filePath.isEmpty()) {
+        return;
+    }
+    if (!filePath.endsWith(QStringLiteral(".xlsx"), Qt::CaseInsensitive)) {
+        QMessageBox::warning(
+            this,
+            QStringLiteral("导入失败"),
+            QStringLiteral("只支持 .xlsx 格式的 Excel 工作簿。\n%1")
+                .arg(studentHeaderNote()));
+        return;
+    }
+
+    std::vector<Student> records;
+    QString error;
+    if (!readStudentsFromWorkbook(filePath, &records, &error)) {
+        QMessageBox::warning(
+            this,
+            QStringLiteral("导入失败"),
+            error.isEmpty() ? QStringLiteral("读取 Excel 文件失败。") : error);
+        return;
+    }
+
+    int inserted = 0;
+    int updated = 0;
+    int errorIndex = -1;
+    QString importError;
+    if (!m_store->importStudents(records, &inserted, &updated, &errorIndex,
+                                 &importError)) {
+        QString message = importError.isEmpty()
+            ? QStringLiteral("导入学生失败。")
+            : importError;
+        if (errorIndex >= 0) {
+            message = QStringLiteral("第 %1 行：%2")
+                          .arg(errorIndex + 2)
+                          .arg(message);
+        }
+        QMessageBox::warning(this, QStringLiteral("导入失败"), message);
+        return;
+    }
+
+    QMessageBox::information(
+        this,
+        QStringLiteral("导入成功"),
+        QStringLiteral("新增 %1 条、更新 %2 条").arg(inserted).arg(updated));
 }
 
 QString StudentPage::selectedStudentId() const
