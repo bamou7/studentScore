@@ -6,7 +6,7 @@
 
 ## 界面预览
 
-> 以下截图来自 v2.3 的界面，主体页面仍然相近；v2.4 调整了数据菜单和页面操作栏，v2.5 新增了帮助菜单与更新检查，具体以下方功能说明为准。
+以下截图来自 v2.5（2.5.0），示例数据也以当前版本为准。
 
 ### 查询统计
 
@@ -19,6 +19,20 @@
 ### 成绩录入
 
 ![成绩录入页面](docs/images/score-entry.png)
+
+### 帮助与使用说明
+
+![帮助与使用说明窗口](docs/images/help-guide.png)
+
+### 导入学生数据
+
+![导入学生数据窗口](docs/images/import-students.png)
+
+### 导出成绩
+
+![导出成绩前的筛选](docs/images/export-scores-dialog.png)
+
+![导出的成绩工作表](docs/images/excel-export.png)
 
 ### 系统架构
 
